@@ -338,6 +338,35 @@ def assistant_seed(vault: Path) -> str | None:
     return None
 
 
+def _assistant_field(vault: Path, key: str) -> str | None:
+    core = _identity_core(vault)
+    assistant = core.get("assistant") if isinstance(core, dict) else None
+    if isinstance(assistant, dict):
+        value = str(assistant.get(key) or "").strip()
+        return value or None
+    return None
+
+
+def assistant_public_key(vault: Path) -> str | None:
+    """The assistant's signing public key (``ssh-ed25519 ...``), if it has one."""
+    return _assistant_field(vault, "public_key")
+
+
+def assistant_key_fingerprint(vault: Path) -> str | None:
+    """``SHA256:...`` fingerprint of the signing key, as ``ssh-keygen -l`` shows it."""
+    return _assistant_field(vault, "key_fingerprint")
+
+
+def assistant_verify_phrase(vault: Path) -> str | None:
+    """Three words derived from the signing key, read aloud to confirm it."""
+    return _assistant_field(vault, "verify_phrase")
+
+
+def assistant_say_it(vault: Path) -> str | None:
+    """How to pronounce the canonical name, stressed syllable in capitals."""
+    return _assistant_field(vault, "say_it")
+
+
 def assistant_aliases(vault: Path) -> frozenset[str]:
     """Name tokens that mean the assistant. Defaults to ``{assistant_name}``."""
     core = _identity_core(vault)

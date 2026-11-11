@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Agent names are built to be spoken, and agents can sign what they write.**
+  New agents get names from `lisan/tools/callsign.py`: easy consonant-vowel
+  syllables, compared by how the sounds are made, chosen to stand apart from
+  the owner's name, people and agents in the vault, wake words and everyday
+  speech. Setup now asks the owner's name before naming the agent, shows how
+  to say the name, warns about custom names likely to be misheard, and only
+  makes a new identity when asked to (a typo no longer rerolls it). Each agent
+  gets an ed25519 signing key made with `ssh-keygen`, kept in the credentials
+  store. `lisan identity` shows the identity, adds a key to an existing
+  install (`keygen`), signs and verifies messages, and lets the owner pin
+  another agent's key after comparing verify phrases. The agent gets
+  `sign_message` and `verify_message` tools. Existing agents keep their names.
+  See docs/agent_identity.md.
 - **The 2026-10-29 audit series** (Claude, co-author; one commit per fix,
   each with a regression test). Highlights:
   - *Safety.* `send_email` now needs the owner's yes for the exact message

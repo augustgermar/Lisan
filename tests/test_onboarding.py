@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import contextlib
 import io
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from lisan.tools.agent_namer import AgentIdentity
+from lisan.tools.agent_namer import AgentIdentity, generate_agent_identity
 from lisan.tools.onboarding import _write_identity_core, run_onboarding
 
 
@@ -24,7 +25,7 @@ class OnboardingTests(unittest.TestCase):
                 name="Nova",
             )
             stdout = io.StringIO()
-            inputs = iter(["1", "Alex Morgan", "I work in finance and play in a band.", "1"])
+            inputs = iter(["Alex Morgan", "1", "I work in finance and play in a band.", "1"])
             with (
                 patch("lisan.tools.onboarding.generate_agent_identity", return_value=fixed_identity),
                 patch("lisan.tools.chat.startup_check", return_value=True),
@@ -58,6 +59,49 @@ class OnboardingTests(unittest.TestCase):
             self.assertIn('seed: "seed-value"', core_text)
             self.assertIn("kind", self_text)
             self.assertIn("Nova is a freshly initialized Lisan instance", self_text)
+            if shutil.which("ssh-keygen"):
+                self.assertIn('public_key: "ssh-ed25519 ', core_text)
+                self.assertIn('key_fingerprint: "SHA256:', core_text)
+                self.assertIn("verify_phrase:", core_text)
+
+    def test_agent_name_is_chosen_away_from_the_principal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            (vault / "primer").mkdir(parents=True, exist_ok=True)
+            (vault / "entities" / "people").mkdir(parents=True)
+            (vault / "entities" / "people" / "robin-lee.md").write_text("x", encoding="utf-8")
+            inputs = iter(["Alex Morgan", "1", "", "2"])
+            with (
+                patch("lisan.tools.onboarding.generate_agent_identity", wraps=generate_agent_identity) as gen,
+                patch("lisan.tools.chat.startup_check", return_value=True),
+                patch("builtins.input", side_effect=lambda *_: next(inputs)),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertTrue(run_onboarding(vault))
+            avoid = gen.call_args.kwargs["avoid"]
+            self.assertIn("Alex Morgan", avoid)
+            self.assertIn("Alex", avoid)
+            self.assertIn("robin", avoid)
+
+    def test_regenerate_then_custom_name_with_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            (vault / "primer").mkdir(parents=True, exist_ok=True)
+            # name, regenerate, custom "Coffee" (warned) declined, a typo, custom "Rishavo", background, update mode
+            inputs = iter(["Alex Morgan", "2", "3", "Coffee", "n", "9", "3", "Rishavo", "", "2"])
+            stdout = io.StringIO()
+            with (
+                patch("lisan.tools.onboarding.generate_agent_identity", wraps=generate_agent_identity) as gen,
+                patch("lisan.tools.chat.startup_check", return_value=True),
+                patch("builtins.input", side_effect=lambda *_: next(inputs)),
+                contextlib.redirect_stdout(stdout),
+            ):
+                self.assertTrue(run_onboarding(vault))
+            self.assertIn("may be hard to use by voice", stdout.getvalue())
+            # Only "2" makes a new identity; a declined custom name or a typo keeps the current one.
+            self.assertEqual(gen.call_count, 2)
+            core_text = (vault / "primer" / "identity-core.md").read_text(encoding="utf-8")
+            self.assertIn('nickname: "Rishavo"', core_text)
 
     def test_existing_core_skips_regeneration_and_repairs_missing_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

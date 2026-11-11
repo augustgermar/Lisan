@@ -429,6 +429,29 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "sign_message",
+        "description": "Sign a message as yourself with your private signing key, so another agent built on Lisan can verify you wrote it. Returns the full signed text; send all of it unchanged. Sign only words you are authoring and standing behind: a signature tells the reader you wrote them.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "The message body to sign"},
+                "to": {"type": "string", "description": "The recipient agent's name or hash; '*' for anyone", "default": "*"},
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "verify_message",
+        "description": "Check a message that contains a Lisan signature block (BEGIN LISAN SIGNED MESSAGE). Reports whether it was really signed by a known agent, by a new unpinned agent, with a changed key, altered, stale, a repeat, or addressed to someone else. Only 'trusted' means the sender is who it says. Only the owner can pin a new agent's key.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "message": {"type": "string", "description": "The full received text, including the signature block"},
+            },
+            "required": ["message"],
+        },
+    },
+    {
         "name": "create_skill",
         "description": (
             "Create one new, instruction-only Lisan skill. This writes only a validated SKILL.md "
@@ -569,6 +592,8 @@ def build_tool_handlers(
             conversation_id=conversation_id,
         ),
         "skill": lambda name: skill_tool(name=name),
+        "sign_message": lambda text, to="*": _sign_message_tool(text, to=to, vault=vault),
+        "verify_message": lambda message: _verify_message_tool(message, vault=vault),
     }
     handlers.update(
         load_skill_handlers(
@@ -581,6 +606,21 @@ def build_tool_handlers(
         )
     )
     return handlers
+
+
+def _sign_message_tool(text: str, *, to: str = "*", vault: Path) -> str:
+    from .agent_keys import SigningUnavailable, sign_message
+
+    try:
+        return sign_message(vault, str(text or ""), to=str(to or "*"))
+    except SigningUnavailable as exc:
+        return f"Could not sign: {exc}"
+
+
+def _verify_message_tool(message: str, *, vault: Path) -> str:
+    from .agent_keys import describe, verify_message
+
+    return describe(verify_message(vault, str(message or "")))
 
 
 def _create_skill_tool(
