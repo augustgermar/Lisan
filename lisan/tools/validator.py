@@ -742,9 +742,9 @@ def _validate_against_schema(path: Path, data: Any, schema: dict[str, Any], repo
             report.add(path, f"{prefix or 'frontmatter'} must be an object")
             return
         required = schema.get("required", [])
-        for field in required:
-            if field not in data:
-                report.add(path, f"Schema required field missing: {prefix}{field}")
+        for required_field in required:
+            if required_field not in data:
+                report.add(path, f"Schema required field missing: {prefix}{required_field}")
         properties = schema.get("properties", {})
         for key, value in data.items():
             if key in properties:
