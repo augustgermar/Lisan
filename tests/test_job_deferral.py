@@ -185,5 +185,113 @@ class WorkerDeferralTests(unittest.TestCase):
         self.assertEqual(summary["processed_count"], 1)
 
 
+class TierBlockedJobsDeferTests(unittest.TestCase):
+    """Work the action tier denies must wait, not be recorded as succeeded.
+
+    Defect: the self_repair.propose/apply and enrichment.seek handlers returned
+    {"status": "blocked"}; the worker marks any non-raising result succeeded,
+    so work queued before the owner raised the tier was silently consumed.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        ensure_repo_layout(self.root)
+        self.vault = vault_root(self.root)
+        self.db_path = self.root / "lisan.sqlite"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _deny(self):
+        from lisan.tools.authority import Ruling
+        return patch("lisan.tools.authority.rule", return_value=Ruling("deny", "tier", ()))
+
+    def _allow(self):
+        from lisan.tools.authority import Ruling
+        return patch("lisan.tools.authority.rule", return_value=Ruling("allow", "ok", ()))
+
+    def _assert_deferred(self, job_id: str, summary: dict) -> dict:
+        job = get_job(job_id, db_path=self.db_path)
+        self.assertNotEqual(job["status"], "succeeded", "blocked work was consumed as succeeded")
+        self.assertEqual(job["status"], "retry_wait")
+        self.assertEqual(job["attempts"], 0)
+        self.assertIn("blocked by action tier", job["error"])
+        self.assertEqual(summary["deferral_count"], 1)
+        self.assertEqual(summary["success_count"], 0)
+        return job
+
+    def test_blocked_self_repair_apply_defers(self) -> None:
+        job_id = enqueue_job("self_repair.apply", {"vault": str(self.vault), "proposal_id": "p1"}, db_path=self.db_path)
+        with self._deny():
+            summary = run_jobs_worker(vault=self.vault, db_path=self.db_path)
+        self._assert_deferred(job_id, summary)
+
+    def test_blocked_self_repair_propose_defers(self) -> None:
+        job_id = enqueue_job("self_repair.propose", {"vault": str(self.vault), "loop_id": "l1"}, db_path=self.db_path)
+        with self._deny():
+            summary = run_jobs_worker(vault=self.vault, db_path=self.db_path)
+        self._assert_deferred(job_id, summary)
+
+    def test_blocked_enrichment_seek_defers(self) -> None:
+        entity = self.vault / "entity.md"
+        entity.write_text("x", encoding="utf-8")
+        job_id = enqueue_job(
+            "enrichment.seek",
+            {"vault": str(self.vault), "entity_path": str(entity), "loop_id": "l1",
+             "deficit_id": "d1", "deficit": "who is X"},
+            db_path=self.db_path,
+        )
+        with self._deny():
+            summary = run_jobs_worker(vault=self.vault, db_path=self.db_path)
+        self._assert_deferred(job_id, summary)
+
+    def test_deferred_job_runs_once_tier_is_raised(self) -> None:
+        """Raising the tier later re-runs the job (the consumed-work defect)."""
+        job_id = enqueue_job("self_repair.apply", {"vault": str(self.vault), "proposal_id": "p1"}, db_path=self.db_path)
+        with self._deny():
+            run_jobs_worker(vault=self.vault, db_path=self.db_path)
+        from lisan.tools.jobs import _connect
+        conn = _connect(self.db_path)
+        conn.execute("UPDATE jobs SET scheduled_for = '2000-01-01T00:00:00Z' WHERE id = ?", (job_id,))
+        conn.commit()
+        conn.close()
+        applied = MagicMock(proposal_id="p1", commit="abc", restart_job_id="r1", report_path=self.root / "r.md")
+        with (
+            self._allow(),
+            patch("lisan.tools.self_repair.apply_approved_proposal", return_value=applied),
+            patch("lisan.tools.jobs._explain_self_repair_apply", return_value="done"),
+            patch("lisan.tools.scheduler._deliver_owner_message"),
+        ):
+            run_jobs_worker(vault=self.vault, db_path=self.db_path)
+        final = get_job(job_id, db_path=self.db_path)
+        self.assertEqual(final["status"], "succeeded", final.get("error"))
+
+    def test_tier_block_deferral_has_long_bound_and_fails_loudly_when_exhausted(self) -> None:
+        from lisan.tools.jobs import TIER_BLOCK_MAX_DEFERRALS, _tier_blocked
+        exc = _tier_blocked("x")
+        self.assertEqual(exc.max_deferrals, TIER_BLOCK_MAX_DEFERRALS)
+        self.assertGreater(exc.max_deferrals, MAX_DEFERRALS)
+        self.assertGreaterEqual(exc.retry_after_seconds, 3600)
+
+    def test_normal_successful_job_still_succeeds(self) -> None:
+        """Other side of the gate: real output is recorded as succeeded."""
+        job_id = enqueue_job("self_repair.bake_check", {"vault": str(self.vault), "proposal_id": "p1"}, db_path=self.db_path)
+        with patch("lisan.tools.self_repair.run_bake_check", return_value={"proposal_id": "p1", "verdict": "ok"}):
+            summary = run_jobs_worker(vault=self.vault, db_path=self.db_path)
+        self.assertEqual(get_job(job_id, db_path=self.db_path)["status"], "succeeded")
+        self.assertEqual(summary["failure_count"], 0)
+
+    def test_empty_result_from_unvalidated_type_does_not_succeed(self) -> None:
+        job_id = enqueue_job("self_repair.bake_check", {"vault": str(self.vault), "proposal_id": "p1"},
+                             max_attempts=1, db_path=self.db_path)
+        with (
+            patch("lisan.tools.self_repair.run_bake_check", return_value={}),
+            patch("lisan.tools.escalation.escalate_terminal_failure"),
+        ):
+            run_jobs_worker(vault=self.vault, db_path=self.db_path)
+        self.assertNotEqual(get_job(job_id, db_path=self.db_path)["status"], "succeeded")
+
+
 if __name__ == "__main__":
     unittest.main()

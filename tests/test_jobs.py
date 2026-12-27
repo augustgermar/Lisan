@@ -10,6 +10,7 @@ from unittest.mock import patch
 from lisan.paths import ensure_repo_layout, vault_root
 from lisan.tools.job_policy import which_jobs_for_turn
 from lisan.tools.jobs import (
+    JOB_OUTPUT_VALIDATOR_OPT_OUTS,
     JOB_OUTPUT_VALIDATORS,
     JobOutputEmpty,
     audit_jobs,
@@ -346,8 +347,12 @@ class JobOutputValidationTests(unittest.TestCase):
         with self.assertRaises(JobOutputEmpty):
             validate_job_output("dreamer.maintenance", None)
 
-    def test_none_result_passes_for_unvalidated_job(self):
-        validate_job_output("task.reminder", None)
+    def test_none_result_rejected_for_previously_unvalidated_job(self):
+        # UPDATED (was test_none_result_passes_for_unvalidated_job): that test
+        # encoded "types with no specific validator accept None". The default
+        # validator now rejects it. See PR description.
+        with self.assertRaises(JobOutputEmpty):
+            validate_job_output("task.reminder", None)
 
     def test_empty_dict_fails_for_dreamer(self):
         with self.assertRaises(JobOutputEmpty):
@@ -376,10 +381,36 @@ class JobOutputValidationTests(unittest.TestCase):
     def test_pattern_audit_with_report_passes(self):
         validate_job_output("pattern.audit", {"report_path": "/tmp/r.md", "report": {}})
 
-    def test_unregistered_job_always_passes(self):
+    def test_unregistered_job_passes_with_real_output_only(self):
+        # UPDATED (was test_unregistered_job_always_passes, which asserted
+        # None and {} pass for task.run_codex / capture.observe). Non-empty
+        # output still passes; None/{} no longer do.
         validate_job_output("task.run_codex", {"anything": "goes"})
-        validate_job_output("task.run_codex", None)
-        validate_job_output("capture.observe", {})
+        with self.assertRaises(JobOutputEmpty):
+            validate_job_output("task.run_codex", None)
+        with self.assertRaises(JobOutputEmpty):
+            validate_job_output("capture.observe", {})
+
+    def test_default_validator_rejects_none_empty_blocked_for_every_unvalidated_type(self):
+        from lisan.tools.jobs import JOB_OUTPUT_VALIDATOR_OPT_OUTS, JOB_TYPES
+        unvalidated = sorted(set(JOB_TYPES) - set(JOB_OUTPUT_VALIDATORS) - set(JOB_OUTPUT_VALIDATOR_OPT_OUTS))
+        self.assertGreaterEqual(len(unvalidated), 20)
+        for jt in unvalidated:
+            for bad in (None, {}, [], "", {"status": "blocked", "reason": "tier"}):
+                with self.subTest(job_type=jt, result=bad):
+                    with self.assertRaises(JobOutputEmpty):
+                        validate_job_output(jt, bad)
+            validate_job_output(jt, {"ok": 1})  # the other side of the gate
+
+    def test_specific_validator_also_rejects_blocked(self):
+        with self.assertRaises(JobOutputEmpty):
+            validate_job_output("dreamer.maintenance", {"status": "blocked", "reason": "x", "summary": "s"})
+
+    def test_opt_outs_are_documented_real_types(self):
+        from lisan.tools.jobs import JOB_OUTPUT_VALIDATOR_OPT_OUTS, JOB_TYPES
+        for jt, reason in JOB_OUTPUT_VALIDATOR_OPT_OUTS.items():
+            self.assertIn(jt, JOB_TYPES)
+            self.assertTrue(str(reason).strip(), f"opt-out for {jt} has no documented reason")
 
     def test_all_validated_types_are_real_job_types(self):
         from lisan.tools.jobs import JOB_TYPES
