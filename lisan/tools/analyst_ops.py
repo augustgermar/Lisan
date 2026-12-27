@@ -53,10 +53,10 @@ def run_analyst_scan(
         (subject, build_analyst_bundle(vault, subject)) for subject in subjects
     ]
     for subject, bundle in bundles:
-        if provider or model:
-            response = agent.run_json(bundle, significance="high", provider=provider, model=model)
-        else:
-            response = json.loads(agent.fallback_output(bundle))
+        # provider=None means "use the routing table", not deterministic
+        # fallback. The old gate made scheduled analyst scans succeed
+        # without ever calling the LLM analyst.
+        response = agent.run_json(bundle, significance="high", provider=provider, model=model, provider_error_mode="raise")
         responses.append(response)
         for pattern in response.get("patterns") or []:
             if not isinstance(pattern, dict):
@@ -299,18 +299,7 @@ def review_pattern(vault: Path, pattern_path: Path, pattern: dict[str, Any] | No
         significance="medium",
         provider=provider,
         model=model,
-    ) if (provider or model) else json.loads(
-        SkepticAgent(vault=vault).fallback_output(
-            json.dumps(
-                {
-                    "frontmatter": doc.frontmatter,
-                    "body": doc.body,
-                    "pattern": pattern,
-                },
-                indent=2,
-                ensure_ascii=True,
-            )
-        )
+        provider_error_mode="raise",
     )
     try:
         approved_for_dreamer = bool(skeptical.get("approved_for_dreamer", False))
@@ -605,10 +594,7 @@ def run_self_analyst_scan(
     pattern_paths: list[Path] = []
     review_paths: list[Path] = []
 
-    if provider or model:
-        response = agent.run_json(bundle, significance="high", provider=provider, model=model)
-    else:
-        response = json.loads(agent.fallback_output(bundle))
+    response = agent.run_json(bundle, significance="high", provider=provider, model=model, provider_error_mode="raise")
 
     self_entity_id = self_ent["id"]
     for pattern in response.get("patterns") or []:
