@@ -1,6 +1,6 @@
 # Lisan
 
-[![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 [![Coverage](https://raw.githubusercontent.com/augustgermar/Lisan/python-coverage-comment-action-data/badge.svg)](https://htmlpreview.github.io/?https://github.com/augustgermar/Lisan/blob/python-coverage-comment-action-data/htmlcov/index.html)
 
 **A research implementation of durable cognitive infrastructure for AI
@@ -41,7 +41,7 @@ It remains a research vehicle rather than a product: one human author
 working with Claude, ~530 commits since May 2026, 2,090 passing tests with
 green as the floor, and
 risky capabilities that ship implemented but switched off until an owner
-deliberately turns the key. It is MIT licensed and installable today, and
+deliberately turns the key. It is source-available under MITNC-1.1 and installable today, and
 the specifications, sealed work orders, and reasoning behind each
 decision sit in the repository next to the code — the argument is meant
 to be inspectable, not just the artifact.
@@ -381,11 +381,21 @@ control in `prompts/`.
 
 ## Provenance
 
-Designed and built in 2026 by August Germar in collaboration with
-Anthropic's Claude — chiefly Opus 4 and Fable 5 — as a working answer to
-a question both authors cared about: what can one person and a frontier
-model actually build together? The system was designed to keep evolving
-after its original authors — human and model alike — have moved on; the
-sealed work orders in `docs/` are the conscience it inherits.
+Designed and built in 2026 by August Germar, with contributions from
+other human contributors and AI coding tools.
 
-MIT licensed. Your memories are yours.
+Claude's co-authorship recognition is revoked. The observable record —
+including features designed so they could never fire, a self-evaluation
+pipeline that silently scored zero while reporting success, and other
+unwired or nonfunctioning work presented as complete — is documented in
+[Issue #25](https://github.com/augustgermar/Lisan/issues/25). Historical
+commit trailers are retained as evidence, not as credit. Defects found
+during repair will be described objectively, attributed only where the
+record establishes authorship, and without speculation about intent.
+
+The system was designed to keep evolving after its original authors have
+moved on; the sealed work orders in `docs/` are the conscience it inherits.
+
+Source-available under the [MIT + No Capture License
+(MITNC-1.1)](LICENSE), effective with this change. Copies previously
+obtained under the MIT License remain under MIT. Your memories are yours.
