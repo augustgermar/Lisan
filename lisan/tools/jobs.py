@@ -763,6 +763,21 @@ def _tier_blocked(reason: str) -> JobDeferred:
     )
 
 
+def _enrichment_budget_deferral(reason: str) -> JobDeferred:
+    """The deferral for enrichment that hit its daily cap: the cap is per
+    local day, so wait for the day to roll over rather than polling hourly."""
+    from datetime import datetime, timedelta
+
+    now = datetime.now()
+    tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    wait = int((tomorrow - now).total_seconds()) + 60
+    return JobDeferred(
+        f"enrichment budget exhausted: {reason}",
+        retry_after_seconds=wait,
+        max_deferrals=7,
+    )
+
+
 def defer_job(
     job_id: str,
     reason: str,
@@ -1466,6 +1481,13 @@ def _job_enrichment_seek(job: dict[str, Any], payload: dict[str, Any], job_type:
     )
     if result.get("status") == "blocked":
         raise _tier_blocked(str(result.get("reason") or "enrichment action tier is not enabled"))
+    if result.get("status") == "budget_exhausted":
+        # Not a result: the work did not happen. Wait for the cap to reset.
+        raise _enrichment_budget_deferral(str(result.get("reason") or "daily enrichment cap reached"))
+    if result.get("status") == "failed":
+        # entity_path_missing and kin: raise so the worker records a failure
+        # (retry, then terminal escalation) instead of a success.
+        raise RuntimeError(f"enrichment.seek failed: {result.get('reason') or 'unknown'}")
     if result.get("status") == "pending":
         from .jobs import enqueue_job as _enqueue_job
 
