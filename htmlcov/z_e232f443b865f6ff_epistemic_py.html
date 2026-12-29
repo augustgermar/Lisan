@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for lisan/tools/epistemic.py: 90%</title>
+    <title>Coverage for lisan/tools/epistemic.py: 92%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_54cfdca1.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>lisan<span class="sep">/</span>tools<span class="sep">/</span>epistemic.py</b>:
-            <span class="pc_cov">90%</span>
+            <span class="pc_cov">92%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">401 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">360<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">41<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">369<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">32<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_e232f443b865f6ff_epochs_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.18.0">coverage.py v7.18.0</a>,
-            created at 2026-12-27 17:29 +0000
+            created at 2026-12-29 17:48 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -481,13 +481,13 @@
     <p class="pln"><span class="n"><a id="t399" href="#t399">399</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t400" href="#t400">400</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t401" href="#t401">401</a></span><span class="t"><span class="key">def</span> <span class="nam">pattern_similarity_score</span><span class="op">(</span><span class="nam">left</span><span class="op">:</span> <span class="nam">str</span><span class="op">,</span> <span class="nam">right</span><span class="op">:</span> <span class="nam">str</span><span class="op">)</span> <span class="op">-&gt;</span> <span class="nam">float</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t402" href="#t402">402</a></span><span class="t">    <span class="nam">left_tokens</span> <span class="op">=</span> <span class="nam">pattern_hypothesis_tokens</span><span class="op">(</span><span class="nam">left</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t403" href="#t403">403</a></span><span class="t">    <span class="nam">right_tokens</span> <span class="op">=</span> <span class="nam">pattern_hypothesis_tokens</span><span class="op">(</span><span class="nam">right</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t404" href="#t404">404</a></span><span class="t">    <span class="key">if</span> <span class="key">not</span> <span class="nam">left_tokens</span> <span class="key">or</span> <span class="key">not</span> <span class="nam">right_tokens</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t402" href="#t402">402</a></span><span class="t">    <span class="nam">left_tokens</span> <span class="op">=</span> <span class="nam">pattern_hypothesis_tokens</span><span class="op">(</span><span class="nam">left</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t403" href="#t403">403</a></span><span class="t">    <span class="nam">right_tokens</span> <span class="op">=</span> <span class="nam">pattern_hypothesis_tokens</span><span class="op">(</span><span class="nam">right</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t404" href="#t404">404</a></span><span class="t">    <span class="key">if</span> <span class="key">not</span> <span class="nam">left_tokens</span> <span class="key">or</span> <span class="key">not</span> <span class="nam">right_tokens</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t405" href="#t405">405</a></span><span class="t">        <span class="key">return</span> <span class="num">0.0</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t406" href="#t406">406</a></span><span class="t">    <span class="nam">overlap</span> <span class="op">=</span> <span class="nam">len</span><span class="op">(</span><span class="nam">left_tokens</span> <span class="op">&amp;</span> <span class="nam">right_tokens</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t407" href="#t407">407</a></span><span class="t">    <span class="nam">union</span> <span class="op">=</span> <span class="nam">len</span><span class="op">(</span><span class="nam">left_tokens</span> <span class="op">|</span> <span class="nam">right_tokens</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t408" href="#t408">408</a></span><span class="t">    <span class="key">return</span> <span class="nam">overlap</span> <span class="op">/</span> <span class="nam">union</span> <span class="key">if</span> <span class="nam">union</span> <span class="key">else</span> <span class="num">0.0</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t406" href="#t406">406</a></span><span class="t">    <span class="nam">overlap</span> <span class="op">=</span> <span class="nam">len</span><span class="op">(</span><span class="nam">left_tokens</span> <span class="op">&amp;</span> <span class="nam">right_tokens</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t407" href="#t407">407</a></span><span class="t">    <span class="nam">union</span> <span class="op">=</span> <span class="nam">len</span><span class="op">(</span><span class="nam">left_tokens</span> <span class="op">|</span> <span class="nam">right_tokens</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t408" href="#t408">408</a></span><span class="t">    <span class="key">return</span> <span class="nam">overlap</span> <span class="op">/</span> <span class="nam">union</span> <span class="key">if</span> <span class="nam">union</span> <span class="key">else</span> <span class="num">0.0</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t409" href="#t409">409</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t410" href="#t410">410</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t411" href="#t411">411</a></span><span class="t"><span class="key">def</span> <span class="nam">pattern_contains_diagnostic_language</span><span class="op">(</span><span class="nam">text</span><span class="op">:</span> <span class="nam">str</span><span class="op">,</span> <span class="nam">config</span><span class="op">:</span> <span class="nam">dict</span> <span class="op">|</span> <span class="key">None</span> <span class="op">=</span> <span class="key">None</span><span class="op">)</span> <span class="op">-&gt;</span> <span class="nam">bool</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -543,9 +543,9 @@
     <p class="mis show_mis"><span class="n"><a id="t461" href="#t461">461</a></span><span class="t">            <span class="key">continue</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t462" href="#t462">462</a></span><span class="t">        <span class="key">if</span> <span class="nam">str</span><span class="op">(</span><span class="nam">pattern</span><span class="op">.</span><span class="nam">get</span><span class="op">(</span><span class="str">&quot;pattern_type&quot;</span><span class="op">)</span> <span class="key">or</span> <span class="str">&quot;&quot;</span><span class="op">)</span> <span class="key">not</span> <span class="key">in</span> <span class="op">{</span><span class="nam">pattern_type</span><span class="op">,</span> <span class="str">&quot;other&quot;</span><span class="op">,</span> <span class="str">&quot;&quot;</span><span class="op">}</span> <span class="key">and</span> <span class="nam">pattern_type</span> <span class="key">not</span> <span class="key">in</span> <span class="op">{</span><span class="str">&quot;other&quot;</span><span class="op">}</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t463" href="#t463">463</a></span><span class="t">            <span class="key">continue</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t464" href="#t464">464</a></span><span class="t">        <span class="nam">score</span> <span class="op">=</span> <span class="nam">pattern_similarity_score</span><span class="op">(</span><span class="nam">hypothesis</span><span class="op">,</span> <span class="nam">str</span><span class="op">(</span><span class="nam">pattern</span><span class="op">.</span><span class="nam">get</span><span class="op">(</span><span class="str">&quot;hypothesis&quot;</span><span class="op">)</span> <span class="key">or</span> <span class="nam">pattern</span><span class="op">.</span><span class="nam">get</span><span class="op">(</span><span class="str">&quot;summary&quot;</span><span class="op">)</span> <span class="key">or</span> <span class="str">&quot;&quot;</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t465" href="#t465">465</a></span><span class="t">        <span class="key">if</span> <span class="nam">score</span> <span class="op">&gt;=</span> <span class="nam">similarity_threshold</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t466" href="#t466">466</a></span><span class="t">            <span class="key">return</span> <span class="key">True</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t464" href="#t464">464</a></span><span class="t">        <span class="nam">score</span> <span class="op">=</span> <span class="nam">pattern_similarity_score</span><span class="op">(</span><span class="nam">hypothesis</span><span class="op">,</span> <span class="nam">str</span><span class="op">(</span><span class="nam">pattern</span><span class="op">.</span><span class="nam">get</span><span class="op">(</span><span class="str">&quot;hypothesis&quot;</span><span class="op">)</span> <span class="key">or</span> <span class="nam">pattern</span><span class="op">.</span><span class="nam">get</span><span class="op">(</span><span class="str">&quot;summary&quot;</span><span class="op">)</span> <span class="key">or</span> <span class="str">&quot;&quot;</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t465" href="#t465">465</a></span><span class="t">        <span class="key">if</span> <span class="nam">score</span> <span class="op">&gt;=</span> <span class="nam">similarity_threshold</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t466" href="#t466">466</a></span><span class="t">            <span class="key">return</span> <span class="key">True</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t467" href="#t467">467</a></span><span class="t">    <span class="key">return</span> <span class="key">False</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t468" href="#t468">468</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t469" href="#t469">469</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
@@ -899,7 +899,7 @@
             <a class="nav" href="z_e232f443b865f6ff_epochs_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.18.0">coverage.py v7.18.0</a>,
-            created at 2026-12-27 17:29 +0000
+            created at 2026-12-29 17:48 +0000
         </p>
     </div>
 </footer>
