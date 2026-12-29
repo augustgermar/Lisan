@@ -225,7 +225,7 @@ class EvidenceClaimTests(unittest.TestCase):
             observed_facts=["The note says the user put off the manager update."],
             reliability="medium",
         )
-        result = run_analyst_scan(vault=self.vault)
+        result = run_analyst_scan(vault=self.vault, provider="mock")
         self.assertTrue(result.pattern_paths)
         self.assertTrue(result.review_paths)
         for pattern_path in result.pattern_paths:
@@ -332,7 +332,7 @@ class EvidenceClaimTests(unittest.TestCase):
             observed_facts=["The note says the user shared an update."],
             reliability="medium",
         )
-        result = run_analyst_scan(vault=self.vault)
+        result = run_analyst_scan(vault=self.vault, provider="mock")
         self.assertTrue(result.pattern_paths)
         audit = audit_patterns(self.vault)
         blocked_text = " ".join(" ".join(entry["reasons"]) for entry in audit["blocked"])

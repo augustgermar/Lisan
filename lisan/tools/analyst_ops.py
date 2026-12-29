@@ -43,6 +43,14 @@ def run_analyst_scan(
     pattern_paths: list[Path] = []
     review_paths: list[Path] = []
     existing_patterns = load_existing_patterns(vault)
+    # A pattern persisted by an earlier scan whose Skeptic call then raised
+    # is still candidate/active with no review on disk. Without this sweep
+    # the retry re-derives it, conflicts with itself, and skips review
+    # forever. Sweep first so a still-down Skeptic fails before the
+    # analyst call is paid for again.
+    review_paths.extend(
+        _review_unreviewed_patterns(vault, existing_patterns, provider=provider, model=model)
+    )
     subjects = eligible_analyst_subjects(vault)
     responses: list[dict[str, Any]] = []
     # A vault without person entities may still contain general longitudinal
@@ -85,6 +93,52 @@ def run_analyst_scan(
     }
     report_path = _write_report(vault, response, pattern_paths, review_paths)
     return AnalystRunResult(report_path=report_path, pattern_paths=pattern_paths, review_paths=review_paths, response=response)
+
+
+def _review_unreviewed_patterns(
+    vault: Path,
+    existing_patterns: list[dict[str, Any]],
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    only_linked_to: str | None = None,
+) -> list[Path]:
+    """Review persisted patterns that never got their Skeptic review.
+
+    A pattern is unreviewed when it is still candidate/active_hypothesis
+    (review_pattern moves it to a reviewed status) and no skeptical_review
+    record names it. The review-record check matters when the review was
+    written but the pattern's status update failed: re-reviewing that
+    pattern would duplicate the review instead of closing the gap.
+    """
+    reviewed_ids: set[str] = set()
+    reviews_dir = vault / "reviews"
+    if reviews_dir.exists():
+        for path in sorted(reviews_dir.glob("*.md")):
+            try:
+                fm = load_markdown(path).frontmatter
+            except Exception:
+                continue
+            reviewed_id = str(fm.get("reviewed_record_id") or "").strip()
+            if reviewed_id:
+                reviewed_ids.add(reviewed_id)
+    review_paths: list[Path] = []
+    for pattern in existing_patterns:
+        status = canonical_pattern_status(str(pattern.get("status") or "candidate"))
+        if status not in {"candidate", "active_hypothesis"}:
+            continue
+        pattern_id = str(pattern.get("id") or "").strip()
+        if not pattern_id or pattern_id in reviewed_ids:
+            continue
+        if only_linked_to is not None and only_linked_to not in (pattern.get("links") or []):
+            continue
+        pattern_path = Path(str(pattern.get("_path") or ""))
+        if not pattern_path.exists():
+            continue
+        review = review_pattern(vault, pattern_path, pattern, provider=provider, model=model)
+        if review is not None:
+            review_paths.append(review.path)
+    return review_paths
 
 
 def _append_pattern_link(path: Path, entity_id: str) -> None:
@@ -594,9 +648,17 @@ def run_self_analyst_scan(
     pattern_paths: list[Path] = []
     review_paths: list[Path] = []
 
-    response = agent.run_json(bundle, significance="high", provider=provider, model=model, provider_error_mode="raise")
-
     self_entity_id = self_ent["id"]
+    # Same orphan sweep as run_analyst_scan, scoped to self-linked patterns
+    # so the self lane does not review the analyst lane's backlog.
+    review_paths.extend(
+        _review_unreviewed_patterns(
+            vault, existing_patterns, provider=provider, model=model,
+            only_linked_to=self_entity_id,
+        )
+    )
+
+    response = agent.run_json(bundle, significance="high", provider=provider, model=model, provider_error_mode="raise")
     for pattern in response.get("patterns") or []:
         if not isinstance(pattern, dict):
             continue
