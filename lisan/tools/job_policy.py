@@ -283,6 +283,9 @@ def which_jobs_for_turn(turn_metadata: dict[str, Any] | None, db_path: Path | No
     if _should_queue_corpus_audit(db_path):
         jobs.append(_job_spec("corpus.audit_priors", turn_metadata, priority_for_job_type("corpus.audit_priors")))
 
+    if _should_queue_manifest(db_path):
+        jobs.append(_job_spec("manifest.regenerate", turn_metadata, priority_for_job_type("manifest.regenerate")))
+
     return jobs
 
 
@@ -356,6 +359,17 @@ def _should_queue_corpus_audit(db_path: Path | None) -> bool:
     """Daily, like the deviation scan: the register is a slow-moving fact
     about the corpus, not a hot path."""
     last = _last_successful_job_time("corpus.audit_priors", db_path)
+    if last is None:
+        return True
+    return _hours_since(last) >= 24
+
+
+def _should_queue_manifest(db_path: Path | None) -> bool:
+    """Daily. Manifests are the vault's table of contents; the job type,
+    handler, priority and coalescing existed with no producer, so manifests
+    went stale indefinitely. generate_manifests is deterministic file
+    generation, no LLM call."""
+    last = _last_successful_job_time("manifest.regenerate", db_path)
     if last is None:
         return True
     return _hours_since(last) >= 24

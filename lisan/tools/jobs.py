@@ -75,9 +75,10 @@ JOB_TYPES = {
 # Indexing/embedding jobs are deterministic and cheap (no LLM call). These are
 # the only jobs the end-of-capture drain runs, so semantic retrieval
 # works without a manual `lisan jobs run`. The LLM-heavy maintenance jobs
-# (analyst.scan, dreamer.maintenance, pattern.audit, manifest.regenerate) stay
-# queued for batch/cron — draining them every turn would put an LLM pass on the
-# critical path of every capture.
+# (analyst.scan, dreamer.maintenance, pattern.audit) stay queued for
+# batch/cron — draining them every turn would put an LLM pass on the
+# critical path of every capture. manifest.regenerate is deterministic
+# file generation (no LLM call) and is queued daily by job_policy.
 INDEX_JOB_TYPES = {
     "index.rebuild_record",
     "index.rebuild_all",
