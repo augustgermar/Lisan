@@ -148,15 +148,44 @@ JOB_OUTPUT_VALIDATORS: dict[str, Any] = {
 }
 
 
+# Job types exempt from the default validator. Empty: no type has earned an
+# exemption. To add one, map the type to the reason its output may legitimately
+# be empty — an undocumented opt-out is not allowed (a test enforces it).
+JOB_OUTPUT_VALIDATOR_OPT_OUTS: dict[str, str] = {}
+
+
+def _default_output_valid(result: Any) -> tuple[bool, str]:
+    """Baseline for every job type without a specific validator.
+
+    Rejects None, empty containers/strings, and ``status == "blocked"``. Before
+    this existed, 28 of 36 types accepted anything, so a handler that did
+    nothing — or was denied by policy — was recorded as succeeded.
+    """
+    if result is None:
+        return False, "returned None"
+    if isinstance(result, Path):
+        return True, ""
+    if isinstance(result, (dict, list, tuple, set, str, bytes)) and len(result) == 0:
+        return False, "result is empty"
+    d = _to_dict(result)
+    if d is not None and str(d.get("status") or "").lower() == "blocked":
+        return False, f"result is blocked: {d.get('reason') or 'no reason given'}"
+    return True, ""
+
+
 def validate_job_output(job_type: str, result: Any) -> None:
     """Check that a job produced meaningful output. Raises JobOutputEmpty
-    if a registered validator rejects the result. Job types without a
-    validator pass through — this is additive, not a gate on everything."""
-    if result is None:
-        validator = JOB_OUTPUT_VALIDATORS.get(job_type)
-        if validator is not None:
-            raise JobOutputEmpty(f"{job_type} returned None")
+    if the type's validator rejects the result.
+
+    Every type is validated: a registered validator if there is one, else the
+    default (non-empty, not blocked), unless the type is listed in
+    JOB_OUTPUT_VALIDATOR_OPT_OUTS with a reason. A specific validator also
+    rejects a blocked result — it is checked first."""
+    if job_type in JOB_OUTPUT_VALIDATOR_OPT_OUTS and job_type not in JOB_OUTPUT_VALIDATORS:
         return
+    valid, reason = _default_output_valid(result)
+    if not valid:
+        raise JobOutputEmpty(f"{job_type} output rejected: {reason}")
     validator = JOB_OUTPUT_VALIDATORS.get(job_type)
     if validator is None:
         return
@@ -703,10 +732,35 @@ class JobDeferred(RuntimeError):
     reschedules into the future and does not spend an attempt.
     """
 
-    def __init__(self, reason: str, retry_after_seconds: int = DEFAULT_DEFER_SECONDS) -> None:
+    def __init__(
+        self,
+        reason: str,
+        retry_after_seconds: int = DEFAULT_DEFER_SECONDS,
+        max_deferrals: int | None = None,
+    ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.retry_after_seconds = max(1, int(retry_after_seconds))
+        # None = the default bound (MAX_DEFERRALS). A handler waiting on a
+        # human decision (the owner raising the action tier) needs a longer
+        # leash than one waiting on a sibling job to finish.
+        self.max_deferrals = max_deferrals
+
+
+# Work blocked by the action tier is waiting on the owner, not on a sibling
+# job: poll hourly for a week, then fail loudly (terminal failure escalates to
+# the owner) rather than either spinning forever or silently "succeeding".
+TIER_BLOCK_RETRY_SECONDS = 3600
+TIER_BLOCK_MAX_DEFERRALS = 168
+
+
+def _tier_blocked(reason: str) -> JobDeferred:
+    """The deferral for work the action tier denied: retry when it may have changed."""
+    return JobDeferred(
+        f"blocked by action tier: {reason}",
+        retry_after_seconds=TIER_BLOCK_RETRY_SECONDS,
+        max_deferrals=TIER_BLOCK_MAX_DEFERRALS,
+    )
 
 
 def defer_job(
@@ -1219,7 +1273,7 @@ def _job_self_repair_propose(job: dict[str, Any], payload: dict[str, Any], job_t
 
     if not authority_rule("self_repair.propose", vault=vault, config=cfg,
                           detail={"loop": payload.get("loop_id")}).allowed:
-        return {"status": "blocked", "reason": "self-repair proposal action is not enabled"}
+        raise _tier_blocked("self-repair proposal action is not enabled")
     loop_id = str(payload.get("loop_id") or "").strip()
     if not loop_id:
         raise ValueError("self_repair.propose requires loop_id")
@@ -1268,7 +1322,7 @@ def _job_self_repair_propose(job: dict[str, Any], payload: dict[str, Any], job_t
     # action_tier=4 — queue Phase B immediately rather than waiting on a
     # human to run `lisan self apply`. _job_self_repair_apply re-checks the
     # authority rule itself, so this queues even when the tier is too low;
-    # it will simply come back "blocked" until the owner raises it.
+    # it will defer (retry hourly, not succeed) until the owner raises it.
     apply_job_id = enqueue_job(
         "self_repair.apply",
         {"vault": str(vault), "repo": str(repo), "proposal_id": proposal.proposal_id},
@@ -1289,7 +1343,7 @@ def _job_self_repair_apply(job: dict[str, Any], payload: dict[str, Any], job_typ
     proposal_id = str(payload.get("proposal_id") or "").strip()
     if not authority_rule("self_repair.apply", vault=vault, config=cfg,
                           detail={"proposal": proposal_id}).allowed:
-        return {"status": "blocked", "reason": "self-repair apply action is not enabled", "proposal_id": proposal_id}
+        raise _tier_blocked(f"self-repair apply action is not enabled (proposal {proposal_id})")
     if not proposal_id:
         raise ValueError("self_repair.apply requires proposal_id")
     repo = Path(str(payload.get("repo") or Path(__file__).resolve().parents[2])).resolve()
@@ -1410,6 +1464,8 @@ def _job_enrichment_seek(job: dict[str, Any], payload: dict[str, Any], job_type:
         providers=providers,
         published_providers=published_providers,
     )
+    if result.get("status") == "blocked":
+        raise _tier_blocked(str(result.get("reason") or "enrichment action tier is not enabled"))
     if result.get("status") == "pending":
         from .jobs import enqueue_job as _enqueue_job
 
@@ -1481,12 +1537,26 @@ def _job_skeptic_review_pattern(job: dict[str, Any], payload: dict[str, Any], jo
         pattern_path = _find_pattern_path(vault, str(payload.get("pattern_id")))
     if not pattern_path:
         raise ValueError("skeptic.review_pattern requires pattern_path or pattern_id")
-    return review_pattern(
+    review = review_pattern(
         vault=vault,
         pattern_path=Path(str(pattern_path)),
         provider=provider,
         model=model,
     )
+    if review is None:
+        # review_pattern returns None when today's review already exists
+        # (new_skeptical_review's FileExistsError, caught there). That is a
+        # legitimate same-day no-op, so report it as a status dict rather
+        # than opting this type out of the default validator — an opt-out
+        # would also let a genuinely broken handler returning None be
+        # recorded as succeeded, which is the defect class the default
+        # validator exists to catch.
+        return {
+            "status": "already_reviewed",
+            "pattern_path": str(pattern_path),
+            "reason": "no new review written; a review for today already exists",
+        }
+    return review
 
 
 def _job_writer_extract_turn(job: dict[str, Any], payload: dict[str, Any], job_type: str, vault: Path, db_path: Path | None, provider: str | None, model: str | None, batch_id: str | None) -> Any:
@@ -1861,6 +1931,7 @@ def run_jobs_worker(
                 job["id"],
                 deferred.reason,
                 retry_after_seconds=deferred.retry_after_seconds,
+                max_deferrals=deferred.max_deferrals if deferred.max_deferrals is not None else MAX_DEFERRALS,
                 db_path=db_path,
             )
             processed.append(updated or job)

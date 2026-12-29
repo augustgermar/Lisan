@@ -64,6 +64,11 @@ def _attempts_today(vault: Path) -> int:
             row = json.loads(line)
         except (json.JSONDecodeError, TypeError):
             continue
+        if str(row.get("terminal_outcome") or "") == "blocked_by_policy":
+            # Denied by the action tier: the job defers and re-polls hourly,
+            # and a denial is not an attempt — counting it would burn the
+            # daily cap before the owner raises the tier.
+            continue
         if str(row.get("date") or "")[:10] == today_iso():
             count += 1
     return count

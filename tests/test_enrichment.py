@@ -395,3 +395,20 @@ def test_direct_evidence_supersedes_inference_and_caps_inference():
         assert load_markdown(entity).frontmatter["source_log"][-1]["confidence"] == 0.6
     finally:
         tmp.cleanup()
+
+
+def test_policy_blocked_rows_do_not_consume_the_daily_cap(tmp_path: Path):
+    """A tier-denied enrichment job defers and re-polls; those denials are not
+    attempts, or the cap would be spent before the owner raises the tier."""
+    from lisan.tools.enrichment import _attempts_today
+
+    vault = vault_root(tmp_path)
+    audit = vault / "reports" / "enrichment-audit.jsonl"
+    audit.parent.mkdir(parents=True, exist_ok=True)
+    today = __import__("lisan.utils", fromlist=["today_iso"]).today_iso()
+    audit.write_text(
+        "".join(f'{{"date":"{today}","terminal_outcome":"blocked_by_policy","stop_ring":"policy"}}\n' for _ in range(5))
+        + f'{{"date":"{today}","terminal_outcome":"unresolved","stop_ring":"owner"}}\n',
+        encoding="utf-8",
+    )
+    assert _attempts_today(vault) == 1
