@@ -392,7 +392,7 @@ class JobOutputValidationTests(unittest.TestCase):
             validate_job_output("capture.observe", {})
 
     def test_default_validator_rejects_none_empty_blocked_for_every_unvalidated_type(self):
-        from lisan.tools.jobs import JOB_OUTPUT_VALIDATOR_OPT_OUTS, JOB_TYPES
+        from lisan.tools.jobs import JOB_TYPES
         unvalidated = sorted(set(JOB_TYPES) - set(JOB_OUTPUT_VALIDATORS) - set(JOB_OUTPUT_VALIDATOR_OPT_OUTS))
         self.assertGreaterEqual(len(unvalidated), 20)
         for jt in unvalidated:
@@ -407,10 +407,28 @@ class JobOutputValidationTests(unittest.TestCase):
             validate_job_output("dreamer.maintenance", {"status": "blocked", "reason": "x", "summary": "s"})
 
     def test_opt_outs_are_documented_real_types(self):
-        from lisan.tools.jobs import JOB_OUTPUT_VALIDATOR_OPT_OUTS, JOB_TYPES
+        from lisan.tools.jobs import JOB_TYPES
         for jt, reason in JOB_OUTPUT_VALIDATOR_OPT_OUTS.items():
             self.assertIn(jt, JOB_TYPES)
             self.assertTrue(str(reason).strip(), f"opt-out for {jt} has no documented reason")
+
+    def test_skeptic_review_pattern_same_day_noop_passes_validation(self):
+        # review_pattern returns None when today's review already exists
+        # (new_skeptical_review raises FileExistsError, caught there). That
+        # is a legitimate no-op, not empty output: the handler must report
+        # it as a status dict so the default validator does not turn it
+        # into a failure with retries.
+        from lisan.tools.jobs import _job_skeptic_review_pattern
+
+        pattern_path = Path("/tmp/pattern.md")
+        with patch("lisan.tools.analyst_ops.review_pattern", return_value=None):
+            result = _job_skeptic_review_pattern(
+                {}, {"pattern_path": str(pattern_path)},
+                "skeptic.review_pattern", Path("/tmp/vault"), None, None, None, None,
+            )
+        self.assertEqual(result["status"], "already_reviewed")
+        self.assertEqual(result["pattern_path"], str(pattern_path))
+        validate_job_output("skeptic.review_pattern", result)  # must not raise
 
     def test_all_validated_types_are_real_job_types(self):
         from lisan.tools.jobs import JOB_TYPES

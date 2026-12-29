@@ -1537,12 +1537,26 @@ def _job_skeptic_review_pattern(job: dict[str, Any], payload: dict[str, Any], jo
         pattern_path = _find_pattern_path(vault, str(payload.get("pattern_id")))
     if not pattern_path:
         raise ValueError("skeptic.review_pattern requires pattern_path or pattern_id")
-    return review_pattern(
+    review = review_pattern(
         vault=vault,
         pattern_path=Path(str(pattern_path)),
         provider=provider,
         model=model,
     )
+    if review is None:
+        # review_pattern returns None when today's review already exists
+        # (new_skeptical_review's FileExistsError, caught there). That is a
+        # legitimate same-day no-op, so report it as a status dict rather
+        # than opting this type out of the default validator — an opt-out
+        # would also let a genuinely broken handler returning None be
+        # recorded as succeeded, which is the defect class the default
+        # validator exists to catch.
+        return {
+            "status": "already_reviewed",
+            "pattern_path": str(pattern_path),
+            "reason": "no new review written; a review for today already exists",
+        }
+    return review
 
 
 def _job_writer_extract_turn(job: dict[str, Any], payload: dict[str, Any], job_type: str, vault: Path, db_path: Path | None, provider: str | None, model: str | None, batch_id: str | None) -> Any:
