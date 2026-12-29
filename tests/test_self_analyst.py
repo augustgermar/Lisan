@@ -256,10 +256,10 @@ class TestRunSelfAnalystScan(unittest.TestCase):
         self.assertEqual(result.pattern_paths, [])
         self.assertIn("not yet eligible", result.response["summary"])
 
-    def test_eligible_scan_runs_deterministic_fallback(self):
+    def test_eligible_scan_runs_with_mock_provider(self):
         _write_self_episodes(self.vault, count=10)
         _write_self_eval_history(self.vault, count=5)
-        result = run_self_analyst_scan(vault=self.vault, db_path=self.db_path)
+        result = run_self_analyst_scan(vault=self.vault, db_path=self.db_path, provider="mock")
         self.assertIsInstance(result, AnalystRunResult)
         self.assertIn("summary", result.response)
         report_path = result.report_path
@@ -270,7 +270,7 @@ class TestRunSelfAnalystScan(unittest.TestCase):
     def test_report_links_patterns_and_reviews(self):
         _write_self_episodes(self.vault, count=10)
         _write_self_eval_history(self.vault, count=5)
-        result = run_self_analyst_scan(vault=self.vault, db_path=self.db_path)
+        result = run_self_analyst_scan(vault=self.vault, db_path=self.db_path, provider="mock")
         fm = load_markdown(result.report_path).frontmatter
         expected_links = len(result.pattern_paths) + len(result.review_paths)
         self.assertEqual(len(fm.get("links") or []), expected_links)
@@ -282,7 +282,7 @@ class TestRunSelfAnalystScan(unittest.TestCase):
             updated = dict(doc.frontmatter)
             updated["summary"] = "I failed to deliver a reminder because the service timed out. Error and retry."
             write_markdown(ep, updated, doc.body)
-        result = run_self_analyst_scan(vault=self.vault, db_path=self.db_path)
+        result = run_self_analyst_scan(vault=self.vault, db_path=self.db_path, provider="mock")
         for pattern_path in result.pattern_paths:
             fm = load_markdown(pattern_path).frontmatter
             links = fm.get("links") or []
