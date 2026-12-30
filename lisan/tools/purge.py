@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,6 +16,7 @@ from ..paths import (
     write_seed_files,
 )
 from .backup import create_backup
+from .kernel import kernel_claim_history_path, kernel_path
 
 
 @dataclass(slots=True)
@@ -57,11 +59,11 @@ def purge_installation(
     # (Layer B — episodes, entities, loops, claims), keep the identity kernel.
     # The kernel file is held in memory across the wipe and restored after
     # reseeding, so the reboot is the same self with amnesia, not a stranger.
-    kernel_bytes: bytes | None = None
-    if preserve_kernel:
-        kernel_path = vault / "primer" / "identity-core.md"
-        if kernel_path.exists():
-            kernel_bytes = kernel_path.read_bytes()
+    kernel_files: dict[Path, bytes] = {}
+    if preserve_kernel and kernel_path(vault).is_file():
+        for path in (kernel_path(vault), kernel_claim_history_path(vault)):
+            if path.is_file():
+                kernel_files[path] = path.read_bytes()
 
     for path in _paths_to_remove(base=base, vault=vault):
         if preserve_config and path.name in ("config.json", "config.yaml"):
@@ -76,10 +78,11 @@ def purge_installation(
         # its layout too, so reseeding lands in the vault that was purged
         ensure_vault_layout(vault)
     result.seeded_files = write_seed_files(vault)
-    if kernel_bytes is not None:
-        kernel_path = vault / "primer" / "identity-core.md"
-        kernel_path.parent.mkdir(parents=True, exist_ok=True)
-        kernel_path.write_bytes(kernel_bytes)
+    if kernel_files:
+        for path, contents in kernel_files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as restored:
+                restored.write(contents)
         result.kernel_preserved = True
     if not preserve_config:
         save_default_config(base / "config.json")

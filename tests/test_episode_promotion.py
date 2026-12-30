@@ -87,8 +87,45 @@ class PromoterTests(unittest.TestCase):
                 self.assertIn(heading, doc.body)
             self.assertIn("Ruth arrived with the saplings", doc.body)
             self.assertIn("Which varieties were planted?", doc.body)  # questions fill open_questions
-            self.assertIn("drafts/2026-07-03-abc-planted-trees.md", doc.frontmatter["links"])
+            self.assertEqual(doc.frontmatter["source_draft"], "drafts/2026-07-03-abc-planted-trees.md")
+            self.assertEqual(doc.frontmatter["links"], [])
             self.assertEqual(doc.frontmatter["confidence"], "high")  # 0.9 maps up
+
+    def test_writer_graph_references_are_resolved_before_strict_promotion(self) -> None:
+        from unittest.mock import patch
+
+        from lisan.frontmatter import dump_markdown
+        from lisan.tools.rebuild_index import index_single_record, open_index_connection
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"LISAN_TEST_RAW_RECORD_WRITES": "0"}):
+            root = Path(tmp)
+            vault = _make_vault(root)
+            draft = _write_draft(vault, "2026-07-03-abc-source.md")
+
+            def entity(rel, record_id):
+                path = vault / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                # Minimal on-disk fixture; only the real producer crosses strict writes.
+                path.write_text(dump_markdown({"id": record_id, "type": "entity"}, "# Invented fixture"), encoding="utf-8")
+
+            entity("entities/people/apple.md", "entity.apple")
+            entity("entities/people/shared.md", "entity.shared-person")
+            entity("entities/things/shared.md", "entity.shared-thing")
+            original_links = ["entity.apple", "entities/people/apple.md", "shared.md",
+                              "This is unrelated descriptive prose.", "drafts/2026-07-03-abc-source.md"]
+            writer = {**WRITER, "frontmatter": {**WRITER["frontmatter"], "links": original_links}}
+            episode = promote_episode_from_writer(
+                vault, writer=writer, draft_path=draft, created="2026-07-03"
+            )
+            fm = load_markdown(episode).frontmatter
+            self.assertEqual(fm["links"], ["entity.apple"])
+            self.assertEqual(fm["source_draft"], "drafts/2026-07-03-abc-source.md")
+            self.assertEqual(fm["unresolved_reference_count"], 2)
+            self.assertEqual(writer["frontmatter"]["links"], original_links)
+            with open_index_connection(root / "index.sqlite") as conn:
+                index_single_record(episode, vault, conn)
+                targets = conn.execute("SELECT target_id FROM links WHERE source_id=?", (fm["id"],)).fetchall()
+            self.assertEqual([row[0] for row in targets], ["entity.apple"])
 
     def test_promotion_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

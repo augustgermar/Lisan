@@ -42,6 +42,7 @@ class ConversationAgent(PromptAgent):
         schema: dict[str, Any] | None = None,
         provider_error_mode: str = "fallback",
         approval_fn: Callable[[str, dict[str, Any]], bool] | None = None,
+        unattended: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
         self.last_tool_calls = []
@@ -61,10 +62,12 @@ class ConversationAgent(PromptAgent):
         # touches this envelope, so forcing every reply through a JSON
         # wrapper buys the pipeline nothing but stiffer language. The one
         # turn type that still needs structure alongside the words is an
-        # interpretation-protocol turn, where the deterministic IIP
-        # validator checks the "interpretation" object — so only request
-        # the schema then.
-        needs_schema = kwargs.get("interpretation_protocol") is not None
+        # interpretation or callback turn: IIP validates its object, and
+        # the drive uses a boolean to request deterministic rendering.
+        needs_schema = (
+            kwargs.get("interpretation_protocol") is not None
+            or kwargs.get("unresolved_thread") is not None
+        )
         # The owner's ceiling applied only to the interlocutor; this agent
         # always stopped at the hard-coded 10.
         conversation_cfg = (self.config or {}).get("conversation") or {}
@@ -83,8 +86,14 @@ class ConversationAgent(PromptAgent):
             provider_error_mode=provider_error_mode,
             **kwargs,
         )
+        if unattended and result.outcome_error:
+            self.last_tool_calls = result.tool_calls or []
+            return {"response": "", "error": result.outcome_error}
         unavailable_tools = self._registered_unavailable_tools(result, tools)
         if unavailable_tools:
+            if unattended:
+                self.last_tool_calls = result.tool_calls or []
+                return {"response": "", "error": "unconfirmed_tool_claim"}
             instruction = (
                 "INTERNAL TOOL-RECOVERY INSTRUCTION: Your previous response claimed that "
                 + ", ".join(unavailable_tools)
@@ -115,6 +124,9 @@ class ConversationAgent(PromptAgent):
             )
         unconfirmed_actions = self._unconfirmed_action_claims(result, tools)
         if unconfirmed_actions:
+            if unattended:
+                self.last_tool_calls = result.tool_calls or []
+                return {"response": "", "error": "unconfirmed_action_claim"}
             instruction = (
                 "INTERNAL TOOL-RECOVERY INSTRUCTION: Your previous response claimed you had "
                 "already completed an action (" + ", ".join(unconfirmed_actions) + ") but no "
@@ -151,6 +163,9 @@ class ConversationAgent(PromptAgent):
             not any(call.get("tool") == "checkin" for call in (result.tool_calls or []))
             and self._claims_checkin_unavailable(result)
         ):
+            if unattended:
+                self.last_tool_calls = result.tool_calls or []
+                return {"response": "", "error": "unconfirmed_checkin_claim"}
             checkin_tool = next((tool for tool in tools if tool.get("name") == "checkin"), None)
             checkin_handler = tool_handlers.get("checkin")
             if checkin_tool is not None and checkin_handler is not None:

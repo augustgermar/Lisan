@@ -406,6 +406,11 @@ def snapshot_self_state(vault: Path | None = None, db_path: Path | None = None) 
             ).fetchone()
             state["queued_due_now"] = int(due_row[0]) if due_row else 0
             index_records = int(conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
+            from .rebuild_index import index_rebuild_status
+
+            rebuild = index_rebuild_status(conn)
+            if rebuild:
+                state["index_rebuild"] = rebuild
             state["database"] = {
                 "path": str(db),
                 "journal_mode": str(conn.execute("PRAGMA journal_mode").fetchone()[0]),
@@ -753,6 +758,13 @@ def render_self_state(state: dict[str, Any]) -> str:
         f"Checked at {state['checked_at']}",
         f"Index: {state.get('index_records', 0)} records",
     ]
+    rebuild = state.get("index_rebuild")
+    if rebuild:
+        status = rebuild.get("status")
+        last = rebuild.get("last_success_at") or "not recorded"
+        lines.append(f"Index rebuild: {status}; last completed {last}")
+        if status in {"building", "failed"}:
+            lines.append("Retrieval may lag current memory; do not treat missing search results as proof of absence.")
     database = state.get("database") or {}
     if database:
         lines.append(

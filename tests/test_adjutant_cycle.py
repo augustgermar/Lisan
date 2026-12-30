@@ -382,3 +382,48 @@ def test_missing_intent_halts(world, tmp_path):
     db2 = tmp_path / "db2.sqlite"
     result = run_cycle(vault2, db2)
     assert result["halted"] and "intent init" in result["reason"]
+
+
+@pytest.mark.parametrize("revoked", [False, True], ids=["current-approval", "revoked-source"])
+def test_confirmation_is_revalidated_at_execution(world, monkeypatch, revoked):
+    from lisan.tools import adjutant_runner
+
+    vault, db, conn = world
+    path = intent_path(vault)
+    intent_doc = load_markdown(path)
+    write_markdown(
+        path, dict(intent_doc.frontmatter, created="2026-01-01", updated="2026-01-01", review_after="2027-01-01"),
+        intent_doc.body,
+    )
+    loop_id = _task_loop(vault, conn, "Independent synthetic confirmation", kind="draft")
+    conn.close()
+    approval_id = create_confirmation_for_task(
+        vault, task_id=loop_id, task_summary="synthetic", planned_action="synthetic",
+        risk="outbound", db_path=db,
+    )
+    approve_confirmation(vault, approval_id, db_path=db, capture=lambda **_: None)
+
+    original_poll = adjutant_runner.poll
+
+    def poll_then_revoke(reader, *args):
+        selected = original_poll(reader, *args)
+        assert any(task.source == "confirmation" and task.task_id == loop_id for task in selected)
+        if revoked:
+            rel = reader.execute("SELECT record_path FROM confirmations WHERE id=?", (approval_id,)).fetchone()[0]
+            source = vault / rel
+            doc = load_markdown(source)
+            fm = dict(doc.frontmatter, status="resolved", resolution="denied")
+            write_markdown(source, fm, doc.body)
+            # Deliberately keep the indexed approved row stale.
+        return selected
+
+    invoked = []
+
+    def stub_execute(_, __, task, *args, **kwargs):
+        invoked.append(task.task_id)
+        return {"ok": False}
+
+    monkeypatch.setattr(adjutant_runner, "poll", poll_then_revoke)
+    monkeypatch.setattr(adjutant_runner, "_execute_and_report", stub_execute)
+    result = run_cycle(vault, db, config={"adjutant": {"enabled": True}}, deliver=lambda _: None)
+    assert invoked == ([] if revoked else [loop_id]), result

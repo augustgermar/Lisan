@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
+from uuid import uuid4
 
 from ..config import load_config
-from ..frontmatter import FrontmatterError, load_markdown
+from ..frontmatter import FrontmatterError, load_markdown, parse_markdown
 from ..paths import sqlite_path, vault_root
 from ..providers.embeddings import EmbeddingProvider
-from ..utils import listify
+from ..utils import listify, utc_now_iso
 from .common import iter_markdown_files
 from .db import connect as _db_connect
 from .domain_fields import normalize_domain_fields
@@ -25,10 +29,8 @@ from .jobs import ensure_jobs_table
 from .scope import record_scope
 from .vector_store import clear_index_cache, load_index, write_embeddings
 
-# How many records rebuild_index() indexes per commit during the full-vault
-# walk. Small enough that other writers (scheduler, capture jobs) never wait
-# out more than a fraction of a second of a rebuild; large enough that
-# committing isn't the bottleneck itself.
+# Cap the staging transaction size during the full-vault walk. Live writers
+# are independent of these staging transactions.
 REINDEX_CHUNK = 200
 
 SCHEMA_SQL = """
@@ -325,70 +327,198 @@ CREATE INDEX IF NOT EXISTS idx_jobs_coalesce
 """
 
 
+_DERIVED_TABLES = ("files", "links", "claims", "entity_aliases", "entity_epochs", "confirmations", "files_fts")
+_REBUILD_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS index_rebuild_state (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    started_at TEXT,
+    last_success_at TEXT,
+    status TEXT NOT NULL DEFAULT 'idle',
+    revision INTEGER NOT NULL DEFAULT 0,
+    attempt TEXT
+)
+"""
+
+
+class IndexRebuildConflict(RuntimeError):
+    """The live index or its authorization source changed during staging."""
+
+
+def _begin_rebuild(conn: sqlite3.Connection, attempt: str) -> int:
+    # Observe committed derived writes from all existing code paths, not
+    # retrieval logging, jobs or other unrelated runtime state. The virtual
+    # FTS table cannot have triggers; its writers also change the files table.
+    conn.execute("BEGIN IMMEDIATE")
+    with conn:
+        conn.execute(_REBUILD_TABLE_SQL)
+        conn.execute("INSERT OR IGNORE INTO index_rebuild_state (singleton) VALUES (1)")
+        for table in _DERIVED_TABLES[:-1]:
+            for event in ("INSERT", "UPDATE", "DELETE"):
+                conn.execute(f"""
+                    CREATE TRIGGER IF NOT EXISTS index_revision_{table}_{event}
+                    AFTER {event} ON {table}
+                    BEGIN
+                        UPDATE index_rebuild_state SET revision = revision + 1 WHERE singleton = 1;
+                    END
+                """)
+        conn.execute(
+            "UPDATE index_rebuild_state SET status = 'building', started_at = ?, attempt = ? WHERE singleton = 1",
+            (utc_now_iso(), attempt),
+        )
+        return int(conn.execute("SELECT revision FROM index_rebuild_state WHERE singleton = 1").fetchone()[0])
+
+
+def index_rebuild_status(conn: sqlite3.Connection) -> dict[str, str | None] | None:
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='index_rebuild_state'").fetchone():
+        return None
+    row = conn.execute(
+        "SELECT status, started_at, last_success_at FROM index_rebuild_state WHERE singleton = 1"
+    ).fetchone()
+    return dict(zip(("status", "started_at", "last_success_at"), row, strict=True)) if row is not None else None
+
+
+def _prepare_index(vault: Path, stage_db: Path, stage_vectors: Path) -> dict[str, int]:
+    with closing(open_index_connection(stage_db)) as stage:
+        for count, path in enumerate(iter_markdown_files(vault), start=1):
+            index_single_record(path, vault, stage)
+            if count % REINDEX_CHUNK == 0:
+                stage.commit()
+        stage.commit()
+        counts = _index_counts(stage)
+        if stage.execute("SELECT COUNT(*) FROM files_fts").fetchone()[0] != counts["files"]:
+            raise RuntimeError("staged index and lexical index record counts disagree")
+        _embed_and_write(stage, _embed_targets_from_index(vault, stage), stage_vectors)
+        return counts
+
+
+def _copy_derived_tables(conn: sqlite3.Connection) -> None:
+    # Explicit columns tolerate legacy table column order, and never copy
+    # jobs, log rows or any other runtime state from staging.
+    for table in _DERIVED_TABLES:
+        columns = ", ".join(
+            '"' + str(row[1]).replace('"', '""') + '"'
+            for row in conn.execute(f"PRAGMA staging.table_info({table})")
+        )
+        if not columns:
+            raise RuntimeError(f"staging is missing table {table}")
+        conn.execute(f"DELETE FROM main.{table}")
+        conn.execute(f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM staging.{table}")
+
+
+def _publish_index(
+    conn: sqlite3.Connection,
+    vault: Path,
+    stage_db: Path,
+    stage_vectors: Path,
+    embeddings_file: Path,
+    attempt: str,
+    revision: int,
+    counts: dict[str, int],
+) -> None:
+    from .vector_store import EmptyIndexOverwrite, embeddings_lock
+
+    # Publishing directly into the live vector filename keeps old readers
+    # compatible. The two durable resources are still separate: this patch
+    # rolls back Python/SQLite errors, but hard interruption between rename
+    # and COMMIT needs a generation pointer and reader pinning.
+    previous = stage_vectors.with_name("previous-embeddings.bin")
+    with embeddings_lock(embeddings_file):
+        had_previous = embeddings_file.exists()
+        new_vectors = load_index(stage_vectors)
+        if had_previous and not new_vectors.vectors and load_index(embeddings_file).vectors:
+            raise EmptyIndexOverwrite("refusing to replace the active embedding index with an empty rebuild")
+        staged_ids: set[str] = set()
+        with closing(_db_connect(stage_db, readonly=True)) as stage:
+            staged_ids.update(str(row[0]) for row in stage.execute("SELECT id FROM files"))
+        if any(_parent_record_id(key) not in staged_ids for key in new_vectors.vectors):
+            raise RuntimeError("staged vector does not map to a staged record")
+        with stage_vectors.open("rb") as file:
+            os.fsync(file.fileno())
+        if had_previous:
+            os.link(embeddings_file, previous)
+
+        conn.execute("ATTACH DATABASE ? AS staging", (str(stage_db),))
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT revision, attempt FROM index_rebuild_state WHERE singleton = 1").fetchone()
+            if (int(row[0]), str(row[1])) != (revision, attempt):
+                raise IndexRebuildConflict("live index changed during rebuild; kept the active index")
+            if counts["files"] == 0 and conn.execute("SELECT 1 FROM files LIMIT 1").fetchone():
+                raise IndexRebuildConflict("staging produced no records; kept the active index")
+            # Approval records are authority-sensitive. Refuse to republish a
+            # stale approved record whose Markdown was directly changed even
+            # if its writer has not indexed it yet.
+            for row in conn.execute(
+                "SELECT f.path, f.content_hash FROM staging.files f JOIN staging.confirmations c ON c.id=f.id "
+                "WHERE c.resolution = 'approved' AND c.status = 'pending'"
+            ):
+                path = vault / str(row[0])
+                try:
+                    current_hash = hashlib.sha256(path.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
+                except (OSError, UnicodeError) as error:
+                    raise IndexRebuildConflict("staged approval is no longer readable") from error
+                if current_hash != row[1]:
+                    raise IndexRebuildConflict("staged approval changed during rebuild")
+            _copy_derived_tables(conn)
+            conn.execute(
+                "UPDATE index_rebuild_state SET status = 'ready', last_success_at = ? "
+                "WHERE singleton = 1 AND attempt = ?",
+                (utc_now_iso(), attempt),
+            )
+            stage_vectors.replace(embeddings_file)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            # A missing stage file indicates replace succeeded. Do not
+            # restore stale vectors if COMMIT actually returned successfully
+            # and an asynchronous interrupt landed immediately afterwards.
+            state = index_rebuild_status(conn)
+            if not stage_vectors.exists() and (state is None or state["status"] != "ready"):
+                if had_previous:
+                    previous.replace(embeddings_file)
+                else:
+                    embeddings_file.unlink(missing_ok=True)
+            raise
+        finally:
+            conn.execute("DETACH DATABASE staging")
+
+
 def rebuild_index(vault: Path | None = None, db_path: Path | None = None, embeddings_file: Path | None = None) -> dict[str, int]:
     vault = vault or vault_root()
     db_path = db_path or sqlite_path()
-    # The embedding store belongs NEXT TO the SQLite index it mirrors — the two
-    # are one index in two files, and resolving them independently let a caller
-    # that passed an explicit db_path still write embeddings into the live
-    # install (that is how tests with temp vaults reached production on
-    # 2026-07-27). Identical to embeddings_path() in the default case.
+    # Keep explicit databases isolated from the installed vector file.
     embeddings_file = embeddings_file or (Path(db_path).parent / "embeddings.bin")
+    embeddings_file.parent.mkdir(parents=True, exist_ok=True)
 
-    # Deliberately NOT unlinked here. write_embeddings() replaces the file
-    # atomically (tmp + rename), so deleting up front bought nothing and cost
-    # two things: a window where the index simply does not exist (a rebuild
-    # that dies partway leaves no index at all), and — because the old file
-    # was already gone by write time — it disarmed the guard that refuses to
-    # replace a populated index with an empty one. That is how a test run
-    # destroyed 971 production vectors on 2026-07-27: unlink first, then write
-    # nothing, and no layer in between could tell it had happened.
-    conn = _db_connect(db_path)
-    conn.row_factory = sqlite3.Row
-    try:
-        ensure_index_schema(conn)
-        # confirmations is in this list by ruling (2026-07-23): it MIRRORS
-        # markdown records, so it is derived state — definition is memory,
-        # runtime is index. A mirror that survived rebuild could let a
-        # hand-edited or restored confirmation drift from its row, and this
-        # table gates real-world actions. adjutant_log and task_runs are
-        # pure runtime history (peers of retrieval_log) and survive.
-        for table in ("files", "links", "claims", "entity_aliases", "entity_epochs", "confirmations"):
-            conn.execute(f"DELETE FROM {table}")
+    with closing(open_index_connection(db_path)) as conn:
+        attempt = uuid4().hex
+        revision = _begin_rebuild(conn, attempt)
         try:
-            conn.execute("DELETE FROM files_fts")
-        except sqlite3.Error:
-            pass
-        conn.commit()
-        # Committed every REINDEX_CHUNK files rather than once at the end: a
-        # full rebuild walks every record in the vault and can run for
-        # minutes, and one open transaction for the whole walk held the
-        # writer that long — the scheduler, live conversation capture, and
-        # tracing all queue behind it and time out (logged as sporadic
-        # "database is locked" bursts). WAL already lets readers run
-        # regardless; committing in chunks lets other writers get a turn
-        # between chunks instead of waiting out the entire rebuild.
-        for count, path in enumerate(iter_markdown_files(vault), start=1):
-            index_single_record(path, vault, conn)
-            if count % REINDEX_CHUNK == 0:
-                conn.commit()
-        conn.commit()
-        embed_targets = _embed_targets_from_index(vault, conn)
-        _embed_and_write(conn, embed_targets, embeddings_file)
-        conn.commit()
-        # Post-commit (the lock is released): re-materialize every active
-        # schedule's alarm job from the freshly indexed records.
-        for row in conn.execute(
-            "SELECT id, status, next_run FROM files WHERE type = 'schedule'"
-        ).fetchall():
+            # Same filesystem as the vector target: final rename and rollback
+            # must be atomic. Stage is private, not discoverable by readers.
+            with TemporaryDirectory(prefix=".lisan-rebuild-", dir=embeddings_file.parent) as directory:
+                staging = Path(directory)
+                stage_db = staging / "staging.sqlite"
+                stage_vectors = staging / "embeddings.bin"
+                counts = _prepare_index(vault, stage_db, stage_vectors)
+                _publish_index(conn, vault, stage_db, stage_vectors, embeddings_file, attempt, revision, counts)
+        except BaseException:
+            with conn:
+                conn.execute(
+                    "UPDATE index_rebuild_state SET status = 'failed' "
+                    "WHERE singleton = 1 AND attempt = ? AND status = 'building'",
+                    (attempt,),
+                )
+            raise
+        finally:
+            clear_index_cache()
+
+        # Only after the index is active and the write lock is released.
+        for row in conn.execute("SELECT id, status, next_run FROM files WHERE type = 'schedule'").fetchall():
             materialize_schedule_job(
                 {"status": row["status"], "next_run": row["next_run"]}, str(row["id"]), db_path
             )
-        counts = _index_counts(conn)
-        clear_index_cache()
         return counts
-    finally:
-        conn.close()
 
 
 def open_index_connection(db_path: Path | None = None) -> sqlite3.Connection:
@@ -497,7 +627,8 @@ def index_single_record(path: Path, vault: Path, conn: sqlite3.Connection) -> bo
     if parent == "drafts" and "needs_revision" not in path.name:
         return False
     try:
-        doc = load_markdown(path)
+        raw = path.read_text(encoding="utf-8")
+        doc = parse_markdown(raw)
     except FrontmatterError:
         return False
 
@@ -513,7 +644,6 @@ def index_single_record(path: Path, vault: Path, conn: sqlite3.Connection) -> bo
     if not file_id or not file_type:
         return False
 
-    raw = path.read_text(encoding="utf-8")
     content_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
     word_count = len(raw.split())
     token_count = max(1, round(word_count * 1.33))
@@ -876,12 +1006,15 @@ def index_single_record(path: Path, vault: Path, conn: sqlite3.Connection) -> bo
 
 def _embed_targets_from_index(vault: Path, conn: sqlite3.Connection) -> list[tuple[str, str]]:
     targets: list[tuple[str, str]] = []
-    rows = conn.execute("SELECT id, path, summary FROM files ORDER BY path").fetchall()
+    rows = conn.execute("SELECT id, path, summary, content_hash FROM files ORDER BY path").fetchall()
     for row in rows:
         try:
-            doc = load_markdown(vault / str(row["path"]))
-        except (FrontmatterError, OSError):
-            continue
+            raw = (vault / str(row["path"])).read_text(encoding="utf-8")
+            doc = parse_markdown(raw)
+        except (FrontmatterError, UnicodeError, OSError) as error:
+            raise IndexRebuildConflict("staged record could not be read for embedding") from error
+        if hashlib.sha256(raw.encode("utf-8")).hexdigest() != row["content_hash"]:
+            raise IndexRebuildConflict("staged record changed before embedding")
         from .entity_story import shared_index_text, source_log_archive_path
         content = shared_index_text(
             doc.frontmatter,

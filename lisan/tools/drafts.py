@@ -6,9 +6,10 @@ from pathlib import Path
 from typing import Any
 
 from ..frontmatter import load_markdown, write_markdown
-from ..utils import slugify, today_iso
+from ..utils import listify, slugify, today_iso
 from .domain_fields import normalize_domain_fields, with_domain_fields
 from .record_factory import new_decision, new_entity, new_knowledge, new_open_loop, new_state
+from .record_refs import build_reference_index, resolve_reference
 
 _WRITER_BLOCK_RE = re.compile(r"## Writer\n\n```json\n(.*?)\n```", re.DOTALL)
 
@@ -93,12 +94,30 @@ def promote_episode_from_writer(
     confidence = wfm.get("confidence", "low")
     if isinstance(confidence, (int, float)):
         confidence = "high" if confidence >= 0.8 else "medium" if confidence >= 0.5 else "low"
-    links = [str(link) for link in (wfm.get("links") or [])]
+    refs = build_reference_index(vault)
+    links: list[str] = []
+    provenance: list[str] = []
+    unresolved_count = 0
     try:
-        links.append(str(draft_path.relative_to(vault)))
+        draft_rel = draft_path.relative_to(vault).as_posix()
     except ValueError:
-        links.append(f"drafts/{draft_path.name}")
-    links.extend(claim_ids or [])
+        draft_rel = ""
+    for raw in listify(wfm.get("links")):
+        candidate = Path(raw)
+        resolution = resolve_reference(raw, vault, refs)
+        if resolution.target:
+            if resolution.target not in links:
+                links.append(resolution.target)
+        elif resolution.kind == "unindexed" and not candidate.is_absolute() and ".." not in candidate.parts:
+            if raw != draft_rel and raw not in provenance:
+                provenance.append(raw)
+        else:
+            unresolved_count += 1
+    claim_ids = list(dict.fromkeys(
+        target for value in claim_ids or []
+        if (target := resolve_reference(value, vault, refs).target).startswith("claim.") and target in refs.ids
+    ))
+    links = list(dict.fromkeys([*links, *claim_ids]))
 
     frontmatter = {
         "id": f"episode.{created}.{slug}",
@@ -113,6 +132,9 @@ def promote_episode_from_writer(
         "disclosure": "private",
         "summary": summary,
         "links": links,
+        **({"source_draft": draft_rel} if draft_rel else {}),
+        **({"reference_provenance": provenance} if provenance else {}),
+        **({"unresolved_reference_count": unresolved_count} if unresolved_count else {}),
         "confidence": str(confidence),
         "confidence_basis": str(wfm.get("confidence_basis") or "Promoted from a skeptic-approved capture draft"),
         "last_confirmed": created,

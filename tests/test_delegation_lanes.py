@@ -47,7 +47,7 @@ def test_type_limit_caps_running_children_inside_the_claim(env):
     second = claim_next_job("w2", db_path=env.db, type_limits=limits)
     assert first and second
     assert claim_next_job("w3", db_path=env.db, type_limits=limits) is None  # cap reached
-    mark_job_succeeded(first["id"], result={}, db_path=env.db)
+    mark_job_succeeded(first["id"], result={}, db_path=env.db, attempt_id=first["attempt_id"])
     assert claim_next_job("w3", db_path=env.db, type_limits=limits) is not None  # a slot freed
 
 
@@ -195,7 +195,7 @@ def test_an_overdue_child_is_failed_not_requeued_and_its_orphan_is_killed(env, m
     monkeypatch.setenv("CODEX_BIN", "fake_codex_for_reaper.sh")
     job_id = _running_child(env, age=60 + OVERDUE_GRACE_SECONDS + 30)
     proc = _orphan(env.tmp, "fake_codex_for_reaper.sh")
-    set_child_pid(job_id, proc.pid, db_path=env.db)
+    set_child_pid(job_id, proc.pid, db_path=env.db, attempt_id=get_job(job_id, db_path=env.db)["attempt_id"])
     try:
         with patch("lisan.tools.escalation._notify_owner", return_value=True) as notify:
             assert reap_overdue_delegations(env.db, vault=env.vault) == ["d1"]
@@ -214,7 +214,7 @@ def test_a_recycled_pid_that_is_not_codex_is_never_killed(env, monkeypatch):
     monkeypatch.setenv("CODEX_BIN", "fake_codex_for_reaper.sh")
     job_id = _running_child(env, age=60 + OVERDUE_GRACE_SECONDS + 30)
     bystander = _orphan(env.tmp, "unrelated_daemon.sh")  # owns the recorded pid now
-    set_child_pid(job_id, bystander.pid, db_path=env.db)
+    set_child_pid(job_id, bystander.pid, db_path=env.db, attempt_id=get_job(job_id, db_path=env.db)["attempt_id"])
     try:
         with patch("lisan.tools.escalation._notify_owner", return_value=True):
             reap_overdue_delegations(env.db, vault=env.vault)

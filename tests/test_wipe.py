@@ -71,3 +71,19 @@ def test_clone_gets_marker(tmp_path):
     assert (clone / "episodes" / "e.md").exists()
     with pytest.raises(wipe.WipeRefused, match="exists"):
         wipe.make_clone(source, tmp_path / "clone")
+
+
+def test_marked_clone_keeps_identity_event_history(tmp_path):
+    from lisan.tools.identity_claims import initialize_claim_history, load_claim_events
+    from lisan.tools.kernel import ceremony, kernel_path
+
+    source = _decoy_vault(tmp_path, marked=False)
+    kernel_path(source).write_text("## Voice\n\n- legacy fixture\n", encoding="utf-8")
+    with ceremony():
+        events = initialize_claim_history(source)
+    clone = wipe.make_clone(source, tmp_path / "clone")
+    report = wipe.wipe_memory_layers(clone)
+    assert "primer/identity-claims.json" in report["kept"]
+    assert load_claim_events(clone) == events
+    assert not (clone / "episodes").exists()
+    assert (source / "episodes" / "e.md").is_file()

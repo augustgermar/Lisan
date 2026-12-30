@@ -5,6 +5,10 @@
   "required": ["response"],
   "properties": {
     "response": { "type": "string" },
+    "include_drive_callback": {
+      "type": "boolean",
+      "description": "Set true only to request the supplied callback question; do not put it in response."
+    },
     "interpretation": {
       "type": "object",
       "description": "Required only on turns carrying an INTERPRETATION_PROTOCOL block; enforced by the deterministic IIP validator, not by this schema.",

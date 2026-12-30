@@ -168,7 +168,13 @@
     "__comment_per_record_chars": "Backstop against a single pathological record. Above this a record is truncated with an in-band marker naming the omitted size.",
     "per_record_chars": 100000,
     "__comment_max_chunks": "Ceiling on how many model calls one bundle may become.",
-    "max_chunks": 12
+    "max_chunks": 12,
+    "__comment_final_context_chars": "Maximum rendered retrieval for conversation, before the provider cap. Contradiction and provenance blocks are not sliced.",
+    "final_context_chars": 180000
+  },
+  "tracing": {
+    "__comment_retain_text": "By default turn trace JSON and SQLite omit user text and provider error messages. Opt in for diagnostics only; transcript storage is separate. Existing traces are unchanged.",
+    "retain_text": false
   },
   "heuristic": {
     "thresholds": {

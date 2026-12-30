@@ -827,6 +827,11 @@ def build_parser() -> argparse.ArgumentParser:
     jobs_audit = jobs_subparsers.add_parser("audit", help="Audit queue health and failure state")
     jobs_audit.add_argument("--db-path", type=Path, default=None)
     jobs_audit.add_argument("--vault", type=Path, default=vault_root())
+    outcome_audit = jobs_subparsers.add_parser(
+        "audit-outcomes", help="Read-only audit of historical scheduled-prompt outcomes on an explicit snapshot",
+    )
+    outcome_audit.add_argument("--vault", type=Path, required=True)
+    outcome_audit.add_argument("--db-path", type=Path, required=True)
     jobs_reap = jobs_subparsers.add_parser("reap-stuck", help="Move stale running jobs back to retry_wait or failed")
     jobs_reap.add_argument("--db-path", type=Path, default=None)
     jobs_reap.add_argument("--timeout-minutes", type=int, default=15)
@@ -2903,6 +2908,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.jobs_command == "audit":
             report = audit_jobs(vault=args.vault, db_path=args.db_path)
             print(format_job_audit(report))
+            return 0
+        if args.jobs_command == "audit-outcomes":
+            from .tools.outcome_audit import audit_historical_prompt_outcomes
+
+            print(json.dumps(audit_historical_prompt_outcomes(args.vault, args.db_path), indent=2))
             return 0
         if args.jobs_command == "reap-stuck":
             report = reap_stuck_jobs(db_path=args.db_path, timeout_minutes=args.timeout_minutes, retry=not args.fail)

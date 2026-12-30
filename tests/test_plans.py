@@ -94,7 +94,7 @@ class PlanExecutionTests(_Env):
             client.return_value.complete.side_effect = RuntimeError("boom")
             run_jobs_worker(vault=self.vault, db_path=self.db)
         plan = list_plans(db_path=self.db)[0]
-        self.assertEqual(plan["job_status"], "succeeded")  # the step job itself succeeded at *running*
+        self.assertEqual(plan["job_status"], "failed")  # terminal step failure is not successful work
         self.assertEqual(plan["steps_done"], 0)
         message = deliver.call_args.args[0]
         self.assertIn("Plan failed", message)

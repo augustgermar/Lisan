@@ -24,6 +24,8 @@ from .job_policy import (
     unique_group_for_job,
 )
 
+from .task_outcomes import OccurrenceFailure
+
 JOB_STATUSES = {
     "queued",
     "running",
@@ -216,7 +218,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     started_at TEXT,
     finished_at TEXT,
     error TEXT,
-    worker_id TEXT
+    worker_id TEXT,
+    attempt_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status_priority
@@ -230,6 +233,11 @@ CREATE INDEX IF NOT EXISTS idx_jobs_coalesce
 
 CREATE INDEX IF NOT EXISTS idx_jobs_batch
     ON jobs(batch_id, status);
+
+CREATE TABLE IF NOT EXISTS job_recurrences (
+    attempt_id TEXT NOT NULL PRIMARY KEY,
+    job_json TEXT NOT NULL
+);
 """
 
 
@@ -300,6 +308,7 @@ def _ensure_jobs_columns(conn: sqlite3.Connection) -> None:
         # pid of the child process a running job spawned (agent.delegate), so
         # cancel can signal it. NULL whenever nothing is running.
         "child_pid": "ALTER TABLE jobs ADD COLUMN child_pid INTEGER",
+        "attempt_id": "ALTER TABLE jobs ADD COLUMN attempt_id TEXT",
     }
     from .db import add_column_if_missing
 
@@ -681,20 +690,22 @@ def claim_next_job(
         if row is None:
             conn.commit()
             return None
-        conn.execute(
+        claimed = conn.execute(
             """
             UPDATE jobs
             SET status = 'running',
                 attempts = attempts + 1,
                 started_at = ?,
                 worker_id = ?,
+                attempt_id = ?,
                 error = NULL
             WHERE id = ?
+            RETURNING *
             """,
-            (now_iso, worker_id, row["id"]),
-        )
+            (now_iso, worker_id, uuid.uuid4().hex, row["id"]),
+        ).fetchone()
         conn.commit()
-        return _row_to_job(conn.execute("SELECT * FROM jobs WHERE id = ?", (row["id"],)).fetchone())
+        return _row_to_job(claimed)
     finally:
         conn.close()
 
@@ -763,6 +774,20 @@ def _tier_blocked(reason: str) -> JobDeferred:
     )
 
 
+def _finish_owned(conn: sqlite3.Connection, row: sqlite3.Row | None) -> dict[str, Any] | None:
+    job = _row_to_job(row)
+    if job and job["status"] in {"succeeded", "failed"} and job["recurrence"] and job["attempt_id"]:
+        # The durable follow-up is written in the same transaction as the winning outcome.
+        conn.execute(
+            "INSERT OR IGNORE INTO job_recurrences (attempt_id, job_json) VALUES (?, ?)",
+            (job["attempt_id"], _json_dumps({
+                key: job[key] for key in ("job_type", "payload", "priority", "max_attempts", "recurrence")
+            })),
+        )
+    conn.commit()
+    return job
+
+
 def defer_job(
     job_id: str,
     reason: str,
@@ -770,17 +795,17 @@ def defer_job(
     retry_after_seconds: int = DEFAULT_DEFER_SECONDS,
     max_deferrals: int = MAX_DEFERRALS,
     db_path: Path | None = None,
+    attempt_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """Reschedule a job that asked to wait, refunding the claimed attempt.
-
-    Bounded: a job that has deferred ``max_deferrals`` times has stopped
-    waiting for a transient condition and is stuck, so it fails terminally
-    and takes the ordinary escalation ladder — the owner hears about it.
-    """
+    """Wait without spending an attempt; return None if this claim lost ownership."""
     conn = _connect(db_path)
     try:
         ensure_jobs_table(conn)
-        row = conn.execute("SELECT attempts, payload_json FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT attempts, payload_json FROM jobs WHERE id = ? AND status = 'running' AND attempt_id IS ?",
+            (job_id, attempt_id),
+        ).fetchone()
         if row is None:
             return None
         payload = _json_loads(row["payload_json"]) or {}
@@ -788,43 +813,25 @@ def defer_job(
             payload = {}
         deferrals = int(payload.get(DEFERRAL_COUNT_KEY) or 0) + 1
         if deferrals > max_deferrals:
-            exhausted = True
+            updated = conn.execute(
+                """UPDATE jobs SET status = 'failed', finished_at = ?, error = ?, scheduled_for = NULL,
+                   started_at = NULL, worker_id = NULL, child_pid = NULL
+                   WHERE id = ? AND status = 'running' AND attempt_id IS ? RETURNING *""",
+                (_iso(), f"deferred {max_deferrals} times without the condition clearing: {reason}", job_id, attempt_id),
+            ).fetchone()
         else:
-            exhausted = False
             payload[DEFERRAL_COUNT_KEY] = deferrals
-            # Refund the attempt spent on claiming: a deferral is not a try.
-            attempts = max(0, int(row["attempts"] or 0) - 1)
-            conn.execute(
-                """
-                UPDATE jobs
-                SET status = 'retry_wait',
-                    attempts = ?,
-                    payload_json = ?,
-                    scheduled_for = ?,
-                    started_at = NULL,
-                    worker_id = NULL,
-                    error = ?
-                WHERE id = ?
-                """,
-                (
-                    attempts,
-                    _json_dumps(payload),
-                    _iso(_now() + timedelta(seconds=max(1, int(retry_after_seconds)))),
-                    f"deferred ({deferrals}/{max_deferrals}): {reason}",
-                    job_id,
-                ),
-            )
-            conn.commit()
+            updated = conn.execute(
+                """UPDATE jobs SET status = 'retry_wait', attempts = ?, payload_json = ?, scheduled_for = ?,
+                   started_at = NULL, worker_id = NULL, child_pid = NULL, attempt_id = NULL, error = ?
+                   WHERE id = ? AND status = 'running' AND attempt_id IS ? RETURNING *""",
+                (max(0, int(row["attempts"] or 0) - 1), _json_dumps(payload),
+                 _iso(_now() + timedelta(seconds=max(1, int(retry_after_seconds)))),
+                 f"deferred ({deferrals}/{max_deferrals}): {reason}", job_id, attempt_id),
+            ).fetchone()
+        return _finish_owned(conn, updated)
     finally:
         conn.close()
-    if exhausted:
-        return mark_job_failed(
-            job_id,
-            f"deferred {max_deferrals} times without the condition clearing: {reason}",
-            retry=False,
-            db_path=db_path,
-        )
-    return get_job(job_id, db_path=db_path)
 
 
 def mark_job_succeeded(
@@ -832,25 +839,19 @@ def mark_job_succeeded(
     result: Any = None,
     result_ref: str | None = None,
     db_path: Path | None = None,
+    *,
+    attempt_id: str | None = None,
 ) -> dict[str, Any] | None:
     conn = _connect(db_path)
     try:
         ensure_jobs_table(conn)
-        now_iso = _iso()
-        conn.execute(
-            """
-            UPDATE jobs
-            SET status = 'succeeded',
-                result_json = ?,
-                result_ref = ?,
-                finished_at = ?,
-                error = NULL
-            WHERE id = ?
-            """,
-            (_json_dumps(result) if result is not None else None, result_ref, now_iso, job_id),
-        )
-        conn.commit()
-        return get_job(job_id, db_path=db_path)
+        row = conn.execute(
+            """UPDATE jobs SET status = 'succeeded', result_json = ?, result_ref = ?, finished_at = ?,
+               error = NULL, child_pid = NULL
+               WHERE id = ? AND status = 'running' AND attempt_id IS ? RETURNING *""",
+            (_json_dumps(result) if result is not None else None, result_ref, _iso(), job_id, attempt_id),
+        ).fetchone()
+        return _finish_owned(conn, row)
     finally:
         conn.close()
 
@@ -860,39 +861,26 @@ def mark_job_failed(
     error: str,
     retry: bool = True,
     db_path: Path | None = None,
+    *,
+    result: dict[str, Any] | None = None,
+    attempt_id: str | None = None,
 ) -> dict[str, Any] | None:
     conn = _connect(db_path)
     try:
         ensure_jobs_table(conn)
-        now_iso = _iso()
-        row = conn.execute("SELECT attempts, max_attempts FROM jobs WHERE id = ?", (job_id,)).fetchone()
-        if row is None:
-            return None
-        attempts = int(row["attempts"] or 0)
-        max_attempts = int(row["max_attempts"] or 0)
-        if retry and attempts < max_attempts:
-            status = "retry_wait"
-            scheduled_for = now_iso
-            finished_at = now_iso
-        else:
-            status = "failed"
-            scheduled_for = None
-            finished_at = now_iso
-        conn.execute(
-            """
-            UPDATE jobs
-            SET status = ?,
-                finished_at = ?,
-                error = ?,
-                scheduled_for = ?,
-                started_at = NULL,
-                worker_id = NULL
-            WHERE id = ?
-            """,
-            (status, finished_at, str(error), scheduled_for, job_id),
-        )
-        conn.commit()
-        return get_job(job_id, db_path=db_path)
+        now = _iso()
+        row = conn.execute(
+            """UPDATE jobs SET
+               status = CASE WHEN ? AND attempts < max_attempts THEN 'retry_wait' ELSE 'failed' END,
+               scheduled_for = CASE WHEN ? AND attempts < max_attempts THEN ? ELSE NULL END,
+               attempt_id = CASE WHEN ? AND attempts < max_attempts THEN NULL ELSE attempt_id END,
+               finished_at = ?, error = ?, started_at = NULL, worker_id = NULL, child_pid = NULL,
+               result_json = COALESCE(?, result_json)
+               WHERE id = ? AND status = 'running' AND attempt_id IS ? RETURNING *""",
+            (retry, retry, now, retry, now, str(error),
+             _json_dumps(result) if result is not None else None, job_id, attempt_id),
+        ).fetchone()
+        return _finish_owned(conn, row)
     finally:
         conn.close()
 
@@ -937,13 +925,18 @@ def get_job(job_id: str, db_path: Path | None = None) -> dict[str, Any] | None:
         conn.close()
 
 
-def set_child_pid(job_id: str, pid: int | None, db_path: Path | None = None) -> None:
+def set_child_pid(
+    job_id: str, pid: int | None, db_path: Path | None = None, *, attempt_id: str | None = None,
+) -> None:
     """Record (or clear) the process a running job spawned. Best-effort."""
     try:
         conn = _connect(db_path)
         try:
             ensure_jobs_table(conn)
-            conn.execute("UPDATE jobs SET child_pid = ? WHERE id = ?", (pid, job_id))
+            conn.execute(
+                "UPDATE jobs SET child_pid = ? WHERE id = ? AND status = 'running' AND attempt_id IS ?",
+                (pid, job_id, attempt_id),
+            )
             conn.commit()
         finally:
             conn.close()
@@ -968,6 +961,7 @@ def cancel_job(job_id: str, db_path: Path | None = None) -> dict[str, Any] | Non
         # canceling a delegation must stop the work, not hide it. Mark it
         # canceled first so the worker, seeing the process die, does not
         # overwrite the status with "failed".
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT status, child_pid FROM jobs WHERE id = ?", (job_id,)).fetchone()
         child_pid = int(row["child_pid"]) if row is not None and row["status"] == "running" and row["child_pid"] else None
         conn.execute(
@@ -975,8 +969,10 @@ def cancel_job(job_id: str, db_path: Path | None = None) -> dict[str, Any] | Non
             UPDATE jobs
             SET status = 'canceled',
                 finished_at = ?,
+                attempt_id = NULL,
+                child_pid = NULL,
                 error = COALESCE(error, 'canceled by user')
-            WHERE id = ?
+            WHERE id = ? AND status IN ('queued','running','retry_wait')
             """,
             (now_iso, job_id),
         )
@@ -1050,7 +1046,9 @@ def retry_job(job_id: str, db_path: Path | None = None) -> dict[str, Any] | None
                 finished_at = NULL,
                 error = NULL,
                 started_at = NULL,
-                worker_id = NULL
+                worker_id = NULL,
+                attempt_id = NULL,
+                child_pid = NULL
             WHERE id = ? AND status IN ('failed', 'retry_wait', 'canceled', 'archived')
             """,
             (now_iso, job_id),
@@ -1589,6 +1587,7 @@ def _job_capture_observe(job: dict[str, Any], payload: dict[str, Any], job_type:
         vault=vault,
         text=text,
         conversation_id=payload.get("conversation_id"),
+        observed_at=payload.get("turn_observed_at"),
         transcript_path=vault / "transcripts" / f"{today_iso()}.md",
         db_path=db_path,
     )
@@ -1601,6 +1600,7 @@ def _job_capture_observe(job: dict[str, Any], payload: dict[str, Any], job_type:
         db_path=db_path,
         observed_response=str(payload.get("response") or ""),
         observed_tool_calls=payload.get("tool_calls") if isinstance(payload.get("tool_calls"), list) else [],
+        owner_turn_id=payload.get("owner_turn_id") if isinstance(payload.get("owner_turn_id"), str) else None,
     )
     # Learning loop, step 1: freeze what this turn did (tool calls, skills
     # used) for the reviewer that comes later. Deterministic, no model call,
@@ -1656,7 +1656,7 @@ def _job_plan_run(job: dict[str, Any], payload: dict[str, Any], job_type: str, v
     from .plans import run_plan_step
     from .scheduler import current_send_fn
 
-    return run_plan_step(
+    outcome = run_plan_step(
         job,
         vault=vault,
         db_path=db_path,
@@ -1664,6 +1664,13 @@ def _job_plan_run(job: dict[str, Any], payload: dict[str, Any], job_type: str, v
         model=model,
         send_fn=current_send_fn(),
     )
+    if outcome.get("status") == "failed":
+        # The plan already attempted its single failure report.
+        raise OccurrenceFailure(
+            outcome.get("reason_code", "plan_step_failed"),
+            str(outcome.get("result") or "plan step failed"), result=outcome,
+        )
+    return outcome
 
 
 def _job_agent_delegate(job: dict[str, Any], payload: dict[str, Any], job_type: str, vault: Path, db_path: Path | None, provider: str | None, model: str | None, batch_id: str | None) -> Any:
@@ -1896,6 +1903,7 @@ def run_jobs_worker(
             get_logger(vault or vault_root()).info(f"jobs.reclaimed_stale count={reclaimed}")
         except Exception:
             pass
+    _drain_recurrences(db_path)
     while True:
         _promote_ready_retry_wait_jobs(db_path)
         job = claim_next_job(
@@ -1912,38 +1920,53 @@ def run_jobs_worker(
             # (generous cap: codex runs are legitimately long).
             with hold_awake(f"job {job['id']}", cap_seconds=3600):
                 result = dispatch_job(job, vault=vault, db_path=db_path, provider=provider, model=model)
-            if _job_was_canceled(job["id"], db_path):
-                # canceled mid-run: the owner's decision stands
+            validate_job_output(str(job.get("job_type") or ""), result)
+            result_data, result_ref = _normalize_job_result(result)
+            updated = mark_job_succeeded(
+                job["id"], result=result_data, result_ref=result_ref, db_path=db_path,
+                attempt_id=job["attempt_id"],
+            )
+            processed.append(updated or get_job(job["id"], db_path=db_path) or job)
+            if updated is not None:
+                successes.append(updated)
+                _record_self_episode(vault, updated, db_path=db_path)
+        except OccurrenceFailure as exc:
+            updated = mark_job_failed(
+                job["id"], str(exc), retry=False, db_path=db_path, result=exc.result,
+                attempt_id=job["attempt_id"],
+            )
+            if updated is None:
                 processed.append(get_job(job["id"], db_path=db_path) or job)
             else:
-                validate_job_output(str(job.get("job_type") or ""), result)
-                result_data, result_ref = _normalize_job_result(result)
-                updated = mark_job_succeeded(job["id"], result=result_data, result_ref=result_ref, db_path=db_path)
-                successes.append(updated or job)
-                processed.append(updated or job)
-                _requeue_recurring(job, db_path=db_path)
-                _record_self_episode(vault, updated or job, db_path=db_path)
+                if exc.notify:
+                    from .escalation import escalate_terminal_failure
+
+                    notice = escalate_terminal_failure(job, str(exc), vault=vault, db_path=db_path, notify_only=True)
+                    try:
+                        updated = _record_occurrence_notice(job["id"], exc.result, notice, db_path=db_path, attempt_id=job["attempt_id"]) or updated
+                    except sqlite3.Error:
+                        pass  # Do not replay a completed notification attempt on a metadata write error.
+                processed.append(updated)
+                failures.append(updated)
+                _record_self_episode(vault, updated, db_path=db_path)
         except JobDeferred as deferred:
-            # Not a failure: no attempt spent, no owner alarm, no episode.
-            # The job comes back when the condition it named has had time
-            # to clear, or fails terminally once it has waited long enough.
             updated = defer_job(
                 job["id"],
                 deferred.reason,
                 retry_after_seconds=deferred.retry_after_seconds,
                 max_deferrals=deferred.max_deferrals if deferred.max_deferrals is not None else MAX_DEFERRALS,
                 db_path=db_path,
+                attempt_id=job["attempt_id"],
             )
-            processed.append(updated or job)
-            if updated is not None and str(updated.get("status")) == "failed":
+            processed.append(updated or get_job(job["id"], db_path=db_path) or job)
+            if updated is not None and updated["status"] == "failed":
                 failures.append(updated)
                 _record_self_episode(vault, updated, db_path=db_path)
-                _requeue_recurring(job, db_path=db_path)
                 from .escalation import escalate_terminal_failure
 
-                escalate_terminal_failure(job, str(updated.get("error") or deferred.reason), vault=vault, db_path=db_path)
-            else:
-                deferrals.append(updated or job)
+                escalate_terminal_failure(updated, str(updated.get("error") or deferred.reason), vault=vault, db_path=db_path)
+            elif updated is not None:
+                deferrals.append(updated)
                 try:
                     from .log import get_logger
 
@@ -1954,31 +1977,33 @@ def run_jobs_worker(
                 except Exception:
                     pass
         except Exception as exc:
-            if _job_was_canceled(job["id"], db_path):
-                # the kill we sent, not a failure to report
-                processed.append(get_job(job["id"], db_path=db_path) or job)
-            else:
-                updated = mark_job_failed(job["id"], str(exc), retry=True, db_path=db_path)
-                failures.append(updated or job)
-                processed.append(updated or job)
-                # Only reschedule once the failure is terminal — retry_wait means
-                # this occurrence is still in flight and will be retried.
-                if updated is not None and str(updated.get("status")) == "failed":
+            job_type = str(job.get("job_type") or "")
+            # An infrastructure exception can follow an external effect. A
+            # scheduled turn/plan is not safe to replay just because it crashed.
+            retry_safe = job_type not in {"task.prompt", "plan.run"}
+            updated = mark_job_failed(
+                job["id"], str(exc), retry=retry_safe, db_path=db_path, attempt_id=job["attempt_id"],
+            )
+            processed.append(updated or get_job(job["id"], db_path=db_path) or job)
+            if updated is not None:
+                failures.append(updated)
+                if updated["status"] == "failed":
                     _record_self_episode(vault, updated, db_path=db_path)
-                    _requeue_recurring(job, db_path=db_path)
-                    # Loud by policy: the owner hears about every terminal
-                    # failure, the job gets exactly one second chance, and a
-                    # second failure files an investigation. Never raises.
-                    from .escalation import escalate_terminal_failure
-
-                    escalate_terminal_failure(job, str(exc), vault=vault, db_path=db_path)
-                    if str(job.get("job_type")) == "plan.run":
+                    if job_type == "plan.run":
                         from .plans import handle_terminal_failure
 
                         try:
-                            handle_terminal_failure(job, vault=vault, db_path=db_path)
+                            handle_terminal_failure(updated, vault=vault, db_path=db_path)
                         except Exception:
                             pass
+                    else:
+                        from .escalation import escalate_terminal_failure
+
+                        escalate_terminal_failure(
+                            updated, str(exc), vault=vault, db_path=db_path, notify_only=not retry_safe,
+                        )
+        if updated is not None:
+            _drain_recurrences(db_path)
         if str(job.get("job_type")) == "agent.delegate":
             _settle_delegation_groups(vault, db_path)  # fast path: a join may have just become ready
         if max_jobs is not None and len(processed) >= max_jobs:
@@ -1995,6 +2020,22 @@ def run_jobs_worker(
         "failures": failures,
         "deferrals": deferrals,
     }
+
+
+def _record_occurrence_notice(
+    job_id: str, result: dict[str, Any], notice: dict[str, Any], *, db_path: Path | None, attempt_id: str,
+) -> dict[str, Any] | None:
+    data = {**result, "failure_notice_status": "acknowledged" if notice.get("notified") else "unconfirmed"}
+    conn = _connect(db_path)
+    try:
+        cursor = conn.execute(
+            "UPDATE jobs SET result_json = ? WHERE id = ? AND status = 'failed' AND attempt_id = ? AND result_json = ?",
+            (_json_dumps(data), job_id, attempt_id, _json_dumps(result)),
+        )
+        conn.commit()
+        return get_job(job_id, db_path=db_path) if cursor.rowcount else None
+    finally:
+        conn.close()
 
 
 def _settle_delegation_groups(vault: Path | None, db_path: Path | None) -> None:
@@ -2026,7 +2067,30 @@ def _record_self_episode(vault: Path | None, job: dict[str, Any], db_path: Path 
         pass
 
 
-def _requeue_recurring(job: dict[str, Any], *, db_path: Path | None = None) -> str | None:
+def _drain_recurrences(db_path: Path | None) -> None:
+    """Restart-safe continuation; stable job IDs make concurrent drains harmless."""
+    try:
+        conn = _connect(db_path)
+        try:
+            ensure_jobs_table(conn)
+            pending = conn.execute("SELECT attempt_id, job_json FROM job_recurrences LIMIT 100").fetchall()
+            for row in pending:
+                job = _json_loads(row["job_json"])
+                if not isinstance(job, dict):
+                    continue
+                stable_id = f"job.recurrence.{row['attempt_id']}"
+                if _requeue_recurring(job, db_path=db_path, next_job_id=stable_id) is not None:
+                    conn.execute("DELETE FROM job_recurrences WHERE attempt_id = ?", (row["attempt_id"],))
+                    conn.commit()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass  # the intent survives and the next drain can try the same ID
+
+
+def _requeue_recurring(
+    job: dict[str, Any], *, db_path: Path | None = None, next_job_id: str | None = None,
+) -> str | None:
     """After a recurring job completes (or fails terminally), enqueue its next
     occurrence. Computed from *now*, so downtime never produces a pile of
     missed instances — the schedule just resumes. Non-fatal by design: a bad
@@ -2049,6 +2113,7 @@ def _requeue_recurring(job: dict[str, Any], *, db_path: Path | None = None) -> s
             max_attempts=int(job.get("max_attempts") or 3),
             recurrence=recurrence,
             db_path=db_path,
+            job_id=next_job_id,
         )
     except Exception as exc:
         try:
@@ -2101,12 +2166,13 @@ def reclaim_stale_running_jobs(db_path: Path | None = None, *, stale_minutes: in
         marks = ",".join("?" for _ in unsafe)
         conn.execute(
             "UPDATE jobs SET status = 'failed', finished_at = ?, started_at = NULL, worker_id = NULL, "
+            "attempt_id = NULL, child_pid = NULL, "
             "error = 'worker died mid-run; not re-run because its side effects are unknown' "
             f"WHERE status = 'running' AND started_at IS NOT NULL AND started_at < ? AND job_type IN ({marks})",
             (_iso(), cutoff, *unsafe),
         )
         cur = conn.execute(
-            "UPDATE jobs SET status = 'queued', started_at = NULL "
+            "UPDATE jobs SET status = 'queued', started_at = NULL, worker_id = NULL, attempt_id = NULL, child_pid = NULL "
             "WHERE status = 'running' AND started_at IS NOT NULL AND started_at < ? "
             # a delegated child is never silently re-run: delegation.reap_overdue_delegations
             # fails it instead, because its side effects are unknown
@@ -2325,7 +2391,9 @@ def reap_stuck_jobs(
             reason = f"stuck running job exceeded {limit} minutes"
             if retry and not safe_retry:
                 reason += "; not retried because its side effects are unknown (retry deliberately with `lisan jobs retry`)"
-            updated = mark_job_failed(job["id"], reason, retry=safe_retry, db_path=db_path)
+            updated = mark_job_failed(
+                job["id"], reason, retry=safe_retry, db_path=db_path, attempt_id=job.get("attempt_id"),
+            )
             if updated is not None:
                 reaped.append(updated)
         return {

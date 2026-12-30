@@ -52,7 +52,7 @@ class JobQueueTests(unittest.TestCase):
         self.assertEqual(job["status"], "running")
         self.assertEqual(job["attempts"], 1)
 
-        mark_job_succeeded(job_id, result={"files": 1}, result_ref="reports/index.md", db_path=self.db_path)
+        mark_job_succeeded(job_id, result={"files": 1}, result_ref="reports/index.md", db_path=self.db_path, attempt_id=job["attempt_id"])
         finished = get_job(job_id, db_path=self.db_path)
         self.assertEqual(finished["status"], "succeeded")
         self.assertEqual(finished["result"], {"files": 1})
@@ -102,7 +102,8 @@ class JobQueueTests(unittest.TestCase):
 
     def test_failed_job_does_not_block_new_job(self) -> None:
         failed = enqueue_job("analyst.scan", {"vault": str(self.vault), "reason": "first"}, db_path=self.db_path)
-        mark_job_failed(failed, "boom", retry=False, db_path=self.db_path)
+        claim = claim_next_job("fixture", db_path=self.db_path)
+        mark_job_failed(failed, "boom", retry=False, db_path=self.db_path, attempt_id=claim["attempt_id"])
         fresh = enqueue_job("analyst.scan", {"vault": str(self.vault), "reason": "second"}, db_path=self.db_path)
         self.assertNotEqual(failed, fresh)
         self.assertEqual(len(list_jobs(status="failed", db_path=self.db_path)), 1)
@@ -200,12 +201,12 @@ class JobQueueTests(unittest.TestCase):
         claimed = claim_next_job("worker-e", db_path=self.db_path)
         self.assertIsNotNone(claimed)
         self.assertEqual(claimed["id"], failed_id)
-        mark_job_failed(claimed["id"], "boom", retry=False, db_path=self.db_path)
+        mark_job_failed(claimed["id"], "boom", retry=False, db_path=self.db_path, attempt_id=claimed["attempt_id"])
 
         claimed = claim_next_job("worker-e", db_path=self.db_path)
         self.assertIsNotNone(claimed)
         self.assertEqual(claimed["id"], retry_wait_id)
-        mark_job_failed(claimed["id"], "try again", retry=True, db_path=self.db_path)
+        mark_job_failed(claimed["id"], "try again", retry=True, db_path=self.db_path, attempt_id=claimed["attempt_id"])
 
         report = audit_jobs(vault=self.vault, db_path=self.db_path)
         text = format_job_audit(report)

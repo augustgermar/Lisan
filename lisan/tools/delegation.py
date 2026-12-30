@@ -278,7 +278,7 @@ def run_delegation(
             working_directory=wd,
             sandbox_mode=mode,
             timeout_seconds=timeout,
-            on_start=lambda pid: set_child_pid(str(job["id"]), pid, db_path=db_path),
+            on_start=lambda pid: set_child_pid(str(job["id"]), pid, db_path=db_path, attempt_id=job.get("attempt_id")),
         )
     except Exception as exc:
         from .jobs import _job_was_canceled
@@ -291,7 +291,7 @@ def run_delegation(
             finish_run(db_path, run_id, ok=False, error=f"{exc.__class__.__name__}: {exc}")
         raise
     finally:
-        set_child_pid(str(job["id"]), None, db_path=db_path)
+        set_child_pid(str(job["id"]), None, db_path=db_path, attempt_id=job.get("attempt_id"))
     finish_run(db_path, run_id, ok=True)
 
     result: dict[str, Any] = {
@@ -431,7 +431,7 @@ def reap_overdue_delegations(
     from datetime import datetime
 
     from .escalation import escalate_terminal_failure
-    from .jobs import _kill_child_group, list_jobs, mark_job_failed, set_child_pid
+    from .jobs import _kill_child_group, list_jobs, mark_job_failed
 
     now = time.time() if now is None else now
     reaped: list[str] = []
@@ -446,18 +446,32 @@ def reap_overdue_delegations(
         limit = int(payload.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS) + OVERDUE_GRACE_SECONDS
         if now - started < limit:
             continue
-        pid = job.get("child_pid")
-        killed = False
-        if pid and _looks_like_our_child(int(pid)):
-            killed = _kill_child_group(int(pid))
         error = (
-            "the worker running this died mid-run (no result by its timeout + grace)"
-            + ("; its orphaned process was killed" if killed else "")
-            + ". It may have partly run, so it was not retried."
+            "the worker running this died mid-run (no result by its timeout + grace). "
+            "It may have partly run, so it was not retried."
         )
-        updated = mark_job_failed(str(job["id"]), error, retry=False, db_path=db_path)
-        set_child_pid(str(job["id"]), None, db_path=db_path)
-        escalate_terminal_failure(updated or job, error, vault=vault, db_path=db_path)
+        updated = mark_job_failed(
+            str(job["id"]), error, retry=False, db_path=db_path, attempt_id=job.get("attempt_id"),
+        )
+        if updated is None:
+            continue
+        # The stale read grants no right to signal a process. Only the reaper
+        # that wins the attempt transition may stop its associated child.
+        pid = job.get("child_pid")
+        if pid and _looks_like_our_child(int(pid)) and _kill_child_group(int(pid)):
+            error += " Its orphaned process was killed."
+            from .db import connect
+
+            conn = connect(db_path)
+            try:
+                conn.execute(
+                    "UPDATE jobs SET error = ? WHERE id = ? AND status = 'failed' AND attempt_id IS ?",
+                    (error, job["id"], job.get("attempt_id")),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        escalate_terminal_failure(updated, error, vault=vault, db_path=db_path)
         reaped.append(str(payload.get("delegation_id") or job["id"]))
     return reaped
 

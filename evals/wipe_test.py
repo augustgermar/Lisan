@@ -96,9 +96,11 @@ def wipe_memory_layers(target: Path) -> dict:
         removed.append("backup.md")
     for name in ("transcripts", "logs"):
         (target / name).mkdir(exist_ok=True)
-    return {"target": str(target), "removed": removed, "kept": ["primer/identity-core.md",
-                                                                "primer/capabilities.md",
-                                                                "primer/operating-style.md"]}
+    kept = ["primer/identity-core.md", "primer/capabilities.md", "primer/operating-style.md"]
+    history = target / "primer" / "identity-claims.json"
+    if history.is_file():
+        kept.append(history.relative_to(target).as_posix())
+    return {"target": str(target), "removed": removed, "kept": kept}
 
 
 def run_wipe_experiment(*, judge_provider: str, judge_model: str, label: str | None = None) -> Path:

@@ -266,11 +266,28 @@ def configured_local_provider(config: dict[str, Any] | None) -> LocalRootProvide
     return LocalRootProvider(roots, extensions=source_cfg.get("include_extensions"))
 
 
+def _after_inquiry_delivery(observed_at: str | None, delivered_at: Any) -> bool:
+    # The opener queues capture before the channel acknowledges the reply.
+    # Delayed observation of that turn is not an answer to that reply.
+    # Pre-existing inquiries lack this marker; preserve their old behavior.
+    if delivered_at is None:
+        return True
+    from datetime import datetime
+
+    try:
+        observed = datetime.fromisoformat(str(observed_at or ""))
+        delivered = datetime.fromisoformat(str(delivered_at))
+        return bool(observed.utcoffset() is not None and delivered.utcoffset() is not None and observed > delivered)
+    except ValueError:
+        return False
+
+
 def resolve_owner_clarification(
     *,
     vault: Path,
     text: str,
     conversation_id: str | None,
+    observed_at: str | None = None,
     transcript_path: Path | None = None,
     db_path: Path | None = None,
 ) -> dict[str, Any] | None:
@@ -294,6 +311,8 @@ def resolve_owner_clarification(
             and str(fm.get("next_action") or "") == "ask_owner"
             and str(fm.get("owner_inquiry_conversation_id") or "") == str(conversation_id)
         ):
+            if not _after_inquiry_delivery(observed_at, fm.get("owner_inquiry_delivered_at")):
+                continue
             if pending is not None:
                 # Ambiguous ownership is safer than guessing which deficit the
                 # sentence answers.

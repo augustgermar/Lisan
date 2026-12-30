@@ -120,7 +120,7 @@ class ConversationPromptTests(unittest.TestCase):
     def _prompt(self) -> str:
         from pathlib import Path as _P
 
-        return (_P(__file__).resolve().parents[1] / "prompts" / "conversation_v1.md").read_text(encoding="utf-8")
+        return (_P(__file__).resolve().parents[1] / "lisan" / "prompt_templates" / "conversation_v1.md").read_text(encoding="utf-8")
 
     def test_commands_demand_a_live_attempt_not_a_remembered_refusal(self):
         text = self._prompt()
@@ -262,7 +262,7 @@ def test_prompt_routes_sandbox_failures_to_the_tool_not_the_owner():
     had run_codex available the whole time."""
     from pathlib import Path as _P
 
-    text = (_P(__file__).resolve().parents[1] / "prompts" / "conversation_v1.md").read_text(encoding="utf-8")
+    text = (_P(__file__).resolve().parents[1] / "lisan" / "prompt_templates" / "conversation_v1.md").read_text(encoding="utf-8")
     assert "SANDBOX ERRORS MEAN USE YOUR TOOL" in text
     lowered = text.lower()
     assert "read-only" in lowered and "execute_task" in lowered

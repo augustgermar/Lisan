@@ -27,7 +27,7 @@ silently chooses which side is true. Disputed claims receive the same gentle
 current-query demotion as explicitly contradicted records.
 
 Entity-story compaction assigns significance to the accumulated story using the
-rubric in `prompts/writer_entity_story_v1.md`. The writer must state a rationale;
+rubric in `lisan/prompt_templates/writer_entity_story_v1.md`. The writer must state a rationale;
 if it omits or emits an invalid level, the existing level is retained.
 
 Entity frontmatter summaries are updated from the same material as their

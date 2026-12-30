@@ -22,6 +22,7 @@ from .epistemic import (
     pattern_counterexample_search_result,
     pattern_is_too_broad,
 )
+from .log import get_logger
 from .record_factory import new_pattern, new_skeptical_review
 
 
@@ -395,6 +396,15 @@ def review_pattern(vault: Path, pattern_path: Path, pattern: dict[str, Any] | No
     return review
 
 
+def _report_links(vault: Path, paths: list[Path]) -> list[str]:
+    from .record_refs import canonicalize_references
+
+    links, unresolved = canonicalize_references([p.relative_to(vault).as_posix() for p in paths], vault)
+    if unresolved:
+        get_logger(vault).warning("Analyst report has %d unresolved references", len(unresolved))
+    return links
+
+
 def _write_report(vault: Path, response: dict[str, Any], pattern_paths: list[Path], review_paths: list[Path]) -> Path:
     today = today_iso()
     stamp = datetime.now().strftime("%Y%m%d%H%M%S")
@@ -412,7 +422,7 @@ def _write_report(vault: Path, response: dict[str, Any], pattern_paths: list[Pat
         "privacy": "personal",
         "disclosure": "private",
         "summary": render_for_display(str(response.get("summary") or "Analyst longitudinal pattern report"), vault),
-        "links": [str(p.relative_to(vault)) for p in pattern_paths + review_paths],
+        "links": _report_links(vault, pattern_paths + review_paths),
         "confidence": "low",
         "confidence_basis": "Analyst longitudinal scan",
         "last_confirmed": today,
@@ -752,7 +762,7 @@ def _write_self_analyst_report(
             str(response.get("summary") or "Self-analyst longitudinal pattern report"),
             vault,
         ),
-        "links": [str(p.relative_to(vault)) for p in pattern_paths + review_paths],
+        "links": _report_links(vault, pattern_paths + review_paths),
         "confidence": "low",
         "confidence_basis": "Self-analyst longitudinal scan",
         "last_confirmed": today,

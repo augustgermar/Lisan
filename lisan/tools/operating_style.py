@@ -109,7 +109,9 @@ def _load_cached(vault: Path, mtime: float) -> dict[str, Any]:
     # Path 2: phrase matching against the body (and against the raw file text
     # for legacy primers that lack frontmatter). Only fills in keys still at
     # their default of None — explicit frontmatter wins.
-    body_text = (doc.body or "").lower()
+    from .standing_instructions import safely_render_operating_style
+
+    body_text = safely_render_operating_style(doc.body or "").lower()
     if style["emotion-naming"] is None:
         if any(p in body_text for p in _EMOTION_NAMING_OFF_PHRASES):
             style["emotion-naming"] = False

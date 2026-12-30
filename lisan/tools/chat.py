@@ -326,6 +326,8 @@ def run_chat(
             domain_override=domain_override,
             db_path=db_path,
             approval_fn=_cli_approval_fn,
+            authenticated_owner_turn=sys.stdin.isatty(),
+            enable_drive_callback=True,
         )
 
         response = str(turn_result.get("response") or "").strip()
@@ -345,9 +347,18 @@ def run_chat(
                 advice_context_active = False
                 if turn_result.get("route") != "advice":
                     advice_topic = None
-            print()
-            print(color(f"  ● {agent_name}", BLUE, BOLD) + color("  ", DIM) + response)
-            print()
+            callback = turn_result.get("_drive_callback")
+            printed = False
+            try:
+                print()
+                print(color(f"  ● {agent_name}", BLUE, BOLD) + color("  ", DIM) + response, flush=True)
+                printed = True
+                print()
+            finally:
+                if callback:
+                    callback.finish(
+                        acknowledged=printed, channel="cli_stdout", reason="stdout_unacknowledged",
+                    )
         else:
             advice_context_active = False
             if turn_result.get("route") != "advice":
@@ -373,6 +384,9 @@ def _process_chat_turn(
     domain_override: str | None = None,
     db_path: Path | None = None,
     approval_fn=None,
+    authenticated_owner_turn: bool = False,
+    enable_drive_callback: bool = False,
+    unattended: bool = False,
 ) -> dict[str, Any]:
 
     advice_history = advice_history if advice_history is not None else []
@@ -405,6 +419,14 @@ def _process_chat_turn(
         "error": None,
     }
     try:
+        if authenticated_owner_turn:
+            from .standing_instructions import edit_standing_instruction
+
+            edited = edit_standing_instruction(vault, text.strip(), owner_turn_id=turn_id)
+            if edited is not None:
+                result["response"] = edited
+                result["route"] = "standing_instruction_edit"
+                return result
         if classification.fast_path_used and classification.deterministic_response:
             record_inline_step("fast_path_response")
             result["response"] = classification.deterministic_response
@@ -438,13 +460,20 @@ def _process_chat_turn(
                 approval_fn=approval_fn,
                 queue_capture=not capture_suppressed,
                 capture_text=text,
+                owner_turn_id=turn_id if authenticated_owner_turn else None,
+                enable_drive_callback=enable_drive_callback,
+                unattended=unattended,
             ),
             agent_name=assistant_display_name(vault),
         )
         result["route"] = "conversation"
         result["response"] = turn_result.get("response") or ""
+        if turn_result.get("error"):
+            result["error"] = turn_result["error"]
         result["queued_jobs"] = turn_result.get("queued_jobs") or []
         result["tool_calls"] = turn_result.get("tool_calls") or []
+        if "_drive_callback" in turn_result:
+            result["_drive_callback"] = turn_result["_drive_callback"]
         result["trace_summary"] = trace.summary()
         return result
     except ProviderError as exc:
@@ -455,16 +484,29 @@ def _process_chat_turn(
         result["error"] = error_message
         result["provider_failure"] = True
         result["provider_error_type"] = exc.__class__.__name__
+        if getattr(exc, "reason_code", None) == "prompt_budget_exceeded":
+            result["reason_code"] = exc.reason_code
+        if isinstance(getattr(exc, "tool_dispatched", None), bool):
+            result["tool_dispatched"] = exc.tool_dispatched
+        if isinstance(getattr(exc, "round_number", None), int):
+            result["round_number"] = exc.round_number
         return result
     except Exception as exc:
         log_error(vault, "chat.process_chat_turn", exc)
         result["error"] = str(exc)
         return result
     finally:
-        finalized = finalize_turn_trace(trace, db_path=db_path or sqlite_path(), vault=vault)
-        result["trace_summary"] = finalized.summary()
-        result["trace"] = finalized.as_dict()
-        reset_current_turn_trace(token)
+        try:
+            finalized = finalize_turn_trace(trace, db_path=db_path or sqlite_path(), vault=vault)
+            result["trace_summary"] = finalized.summary()
+            result["trace"] = finalized.as_dict()
+        except BaseException:
+            callback = result.get("_drive_callback")
+            if callback:
+                callback.finish(reason="turn_failed")
+            raise
+        finally:
+            reset_current_turn_trace(token)
 
 
 def _cli_approval_fn(

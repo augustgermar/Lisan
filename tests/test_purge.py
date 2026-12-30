@@ -102,11 +102,14 @@ class PurgeTests(unittest.TestCase):
         kernel.parent.mkdir(parents=True, exist_ok=True)
         kernel_content = "---\nkernel_hash: \"abc\"\n---\n# Identity Core\nVega, dry wit.\n"
         kernel.write_text(kernel_content, encoding="utf-8")
+        history = kernel.with_name("identity-claims.json")
+        history.write_bytes(b'{"version": 1, "events": []}\n')
 
         result = purge_installation(self.root, preserve_config=True, preserve_kernel=True)
 
         self.assertTrue(result.kernel_preserved)
         self.assertEqual(kernel.read_text(encoding="utf-8"), kernel_content)
+        self.assertEqual(history.read_bytes(), b'{"version": 1, "events": []}\n')
         self.assertFalse((self.vault / "episodes" / "personal.md").exists())
         self.assertFalse((self.root / "lisan.sqlite").exists())
 

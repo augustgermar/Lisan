@@ -97,6 +97,7 @@ NON_IDEMPOTENT_JOB_TYPES = frozenset({
     "agent.delegate",
     "task.run_codex",
     "task.prompt",
+    "plan.run",
     "adjutant.cycle",
     "self_repair.propose",
     "self_repair.apply",

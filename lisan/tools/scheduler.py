@@ -28,6 +28,7 @@ from typing import Any
 
 from ..config import load_config
 from .db import connect as _db_connect
+from .task_outcomes import OccurrenceFailure, classify_chat_result, external_effects
 
 TASK_JOB_TYPES = {"task.reminder", "task.prompt", "task.run_codex"}
 
@@ -432,24 +433,45 @@ def run_task_job(
         if not prompt:
             raise ValueError("task.prompt requires a prompt")
         conversation_id = f"scheduled-{job.get('id')}"
-        result = _process_chat_turn(
-            vault=vault,
-            conversation_id=conversation_id,
-            text=prompt,
-            provider=provider,
-            model=model,
-            db_path=db_path,
-        )
-        response = str(result.get("response") or "").strip()
-        if not response:
-            error = str(result.get("error") or "the pipeline produced no response").strip()
-            response = f"The scheduled task ran but failed: {error}"
-        # Delivery IS the task for a scheduled prompt — an undelivered
-        # response is a silent failure. Re-running the pipeline on retry is
-        # cheap and safe, unlike codex below, so let a delivery error fail
-        # the job and walk the escalation ladder.
-        deliver(_with_late_note(f"⏰ Scheduled: {prompt}\n\n{response}", payload), chat_id)
-        return {"response": response, "delivered": True, "conversation_id": conversation_id}
+        try:
+            result = _process_chat_turn(
+                vault=vault,
+                conversation_id=conversation_id,
+                text=prompt,
+                provider=provider,
+                model=model,
+                db_path=db_path,
+                unattended=True,
+            )
+        except Exception:
+            result = {"error": True}
+        failure = classify_chat_result(result)
+        outcome = {
+            "conversation_id": conversation_id,
+            "effects_status": external_effects(result),
+            "delivered": False,
+            "delivery_status": "not_attempted",
+        }
+        if isinstance(result.get("round_number"), int):
+            outcome["round_number"] = result["round_number"]
+        if failure is not None:
+            outcome.update(generation_status="failed", failure_notice_status="pending")
+            raise OccurrenceFailure(failure.code, str(failure), result=outcome, notify=True)
+
+        response = result["response"].strip()
+        outcome.update(response=response, generation_status="generated")
+        try:
+            if deliver(_with_late_note(f"⏰ Scheduled: {prompt}\n\n{response}", payload), chat_id) is False:
+                raise RuntimeError("transport did not confirm delivery")
+        except Exception:
+            # A timeout can happen after acceptance (or after the first chunk).
+            # Preserve generated output and don't send again or rerun the tools.
+            outcome.update(delivery_status="uncertain", delivered=None)
+            raise OccurrenceFailure(
+                "delivery_uncertain", "response generated; delivery not confirmed", result=outcome,
+            ) from None
+        outcome.update(delivered=True, delivery_status="acknowledged")
+        return outcome
 
     if job_type == "task.run_codex":
         from .execution_tools import run_codex
@@ -486,8 +508,8 @@ def _with_late_note(text: str, payload: dict[str, Any]) -> str:
 def _best_effort_deliver(deliver: Callable[[str, int | None], Any], text: str, chat_id: int | None) -> bool:
     """Codex tasks did their real work already, with side effects a retry
     would repeat — a delivery hiccup surfaces in the job result instead of
-    failing (and re-running) the whole job. Prompt tasks deliberately do
-    NOT use this: their delivery is the task."""
+    failing (and re-running) the whole job. Prompt tasks preserve a separate
+    durable generation/delivery outcome instead."""
     try:
         deliver(text, chat_id)
         return True
