@@ -319,6 +319,58 @@ class TierBlockedJobsDeferTests(unittest.TestCase):
         self.assertEqual(summary["failure_count"], 0)
         self.assertEqual(summary["deferral_count"], 0)
 
+    def _seed_payload(self, job_id: str, **extra) -> None:
+        import json
+        from lisan.tools.jobs import _connect
+        conn = _connect(self.db_path)
+        row = conn.execute("SELECT payload_json FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        payload = json.loads(row["payload_json"])
+        payload.update(extra)
+        conn.execute("UPDATE jobs SET payload_json = ? WHERE id = ?", (json.dumps(payload), job_id))
+        conn.commit()
+        conn.close()
+
+    def test_prior_tier_waiting_does_not_spend_the_budget_allowance(self) -> None:
+        """Codex finding on PR #29: a job that already waited many hours on the
+        action tier must still get its own budget deferrals afterwards."""
+        from lisan.tools.jobs import DEFERRAL_COUNT_KEY
+        entity = self.vault / "entity.md"
+        entity.write_text("x", encoding="utf-8")
+        self._fill_ledger(1)
+        job_id = self._enrichment_job(entity)
+        self._seed_payload(job_id, **{DEFERRAL_COUNT_KEY: 100})  # 100 hourly tier waits
+        with self._allow(), self._cap_config(1):
+            summary = run_jobs_worker(vault=self.vault, db_path=self.db_path)
+        job = get_job(job_id, db_path=self.db_path)
+        self.assertEqual(job["status"], "retry_wait", job.get("error"))
+        self.assertEqual(summary["failure_count"], 0)
+
+    def test_budget_deferrals_are_still_bounded_by_their_own_counter(self) -> None:
+        """Other side: the budget wait must still end (7 deferrals), not wait forever."""
+        entity = self.vault / "entity.md"
+        entity.write_text("x", encoding="utf-8")
+        self._fill_ledger(1)
+        job_id = self._enrichment_job(entity)
+        self._seed_payload(job_id, **{"deferred_count:budget": 7})
+        with self._allow(), self._cap_config(1):
+            summary = run_jobs_worker(vault=self.vault, db_path=self.db_path)
+        job = get_job(job_id, db_path=self.db_path)
+        self.assertEqual(job["status"], "failed")
+        self.assertGreaterEqual(summary["failure_count"], 1)
+
+    def test_budget_waiting_does_not_spend_the_tier_allowance(self) -> None:
+        """Symmetry: seven budget deferrals leave the tier wait's allowance intact."""
+        from lisan.tools.jobs import DEFERRAL_COUNT_KEY
+        entity = self.vault / "entity.md"
+        entity.write_text("x", encoding="utf-8")
+        job_id = self._enrichment_job(entity)
+        self._seed_payload(job_id, **{"deferred_count:budget": 7})
+        with self._deny():
+            run_jobs_worker(vault=self.vault, db_path=self.db_path)
+        job = get_job(job_id, db_path=self.db_path)
+        self.assertEqual(job["status"], "retry_wait", job.get("error"))
+        self.assertIn("blocked by action tier", job["error"])
+
     def test_budget_deferred_enrichment_runs_once_the_cap_clears(self) -> None:
         entity = self.vault / "entity.md"
         entity.write_text("x", encoding="utf-8")

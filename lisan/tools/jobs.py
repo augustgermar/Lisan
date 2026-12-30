@@ -737,6 +737,7 @@ class JobDeferred(RuntimeError):
         reason: str,
         retry_after_seconds: int = DEFAULT_DEFER_SECONDS,
         max_deferrals: int | None = None,
+        condition: str | None = None,
     ) -> None:
         super().__init__(reason)
         self.reason = reason
@@ -745,6 +746,11 @@ class JobDeferred(RuntimeError):
         # human decision (the owner raising the action tier) needs a longer
         # leash than one waiting on a sibling job to finish.
         self.max_deferrals = max_deferrals
+        # Which waited-on condition this is. Each named condition counts its
+        # own deferrals against its own bound; None uses the shared counter.
+        # Without this, waiting hours on one condition (the action tier)
+        # spends the allowance of an unrelated one (the daily budget).
+        self.condition = condition
 
 
 # Work blocked by the action tier is waiting on the owner, not on a sibling
@@ -775,6 +781,7 @@ def _enrichment_budget_deferral(reason: str) -> JobDeferred:
         f"enrichment budget exhausted: {reason}",
         retry_after_seconds=wait,
         max_deferrals=7,
+        condition="budget",
     )
 
 
@@ -784,6 +791,7 @@ def defer_job(
     *,
     retry_after_seconds: int = DEFAULT_DEFER_SECONDS,
     max_deferrals: int = MAX_DEFERRALS,
+    condition: str | None = None,
     db_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Reschedule a job that asked to wait, refunding the claimed attempt.
@@ -801,12 +809,13 @@ def defer_job(
         payload = _json_loads(row["payload_json"]) or {}
         if not isinstance(payload, dict):
             payload = {}
-        deferrals = int(payload.get(DEFERRAL_COUNT_KEY) or 0) + 1
+        count_key = f"{DEFERRAL_COUNT_KEY}:{condition}" if condition else DEFERRAL_COUNT_KEY
+        deferrals = int(payload.get(count_key) or 0) + 1
         if deferrals > max_deferrals:
             exhausted = True
         else:
             exhausted = False
-            payload[DEFERRAL_COUNT_KEY] = deferrals
+            payload[count_key] = deferrals
             # Refund the attempt spent on claiming: a deferral is not a try.
             attempts = max(0, int(row["attempts"] or 0) - 1)
             conn.execute(
@@ -1954,6 +1963,7 @@ def run_jobs_worker(
                 deferred.reason,
                 retry_after_seconds=deferred.retry_after_seconds,
                 max_deferrals=deferred.max_deferrals if deferred.max_deferrals is not None else MAX_DEFERRALS,
+                condition=deferred.condition,
                 db_path=db_path,
             )
             processed.append(updated or job)
