@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 
 from lisan.paths import ensure_repo_layout, vault_root
 from lisan.tools.jobs import (
+    _promote_ready_retry_wait_jobs,
     DEFERRAL_COUNT_KEY,
     MAX_DEFERRALS,
     JobDeferred,
@@ -58,7 +59,7 @@ class DeferJobTests(unittest.TestCase):
         job = self._claimed_job()
         self.assertEqual(job["attempts"], 1)
 
-        deferred = defer_job(job["id"], "waiting on mid-run jobs", retry_after_seconds=300, db_path=self.db_path)
+        deferred = defer_job(job["id"], "waiting on mid-run jobs", retry_after_seconds=300, db_path=self.db_path, attempt_id=job["attempt_id"])
 
         self.assertEqual(deferred["status"], "retry_wait")
         self.assertEqual(deferred["attempts"], 0, "a deferral must not spend an attempt")
@@ -69,24 +70,30 @@ class DeferJobTests(unittest.TestCase):
         """The 08-16 shape: zero backoff meant the retry re-fired while the
         condition it was waiting on was still true."""
         job = self._claimed_job()
-        defer_job(job["id"], "still busy", retry_after_seconds=300, db_path=self.db_path)
+        defer_job(job["id"], "still busy", retry_after_seconds=300, db_path=self.db_path, attempt_id=job["attempt_id"])
         self.assertIsNone(claim_next_job("worker.test", db_path=self.db_path))
 
     def test_deferrals_accumulate_in_the_payload(self) -> None:
         job = self._claimed_job()
         for expected in (1, 2, 3):
-            defer_job(job["id"], "busy", retry_after_seconds=1, db_path=self.db_path)
+            defer_job(job["id"], "busy", retry_after_seconds=1, db_path=self.db_path, attempt_id=job["attempt_id"])
             self.assertEqual(get_job(job["id"], db_path=self.db_path)["payload"][DEFERRAL_COUNT_KEY], expected)
-            claim_next_job("worker.test", db_path=self.db_path)
+            due = _parse(get_job(job["id"], db_path=self.db_path)["scheduled_for"])
+            with patch("lisan.tools.jobs._now", return_value=due):
+                _promote_ready_retry_wait_jobs(self.db_path)
+                job = claim_next_job("worker.test", db_path=self.db_path)
 
     def test_bounded_waiting_ends_in_a_terminal_failure(self) -> None:
         """Waiting forever is its own silent failure. Once the budget is
         spent the job fails for real and takes the escalation ladder."""
         job = self._claimed_job()
         for _ in range(MAX_DEFERRALS):
-            defer_job(job["id"], "busy", retry_after_seconds=1, db_path=self.db_path)
-            claim_next_job("worker.test", db_path=self.db_path)
-        final = defer_job(job["id"], "busy", retry_after_seconds=1, db_path=self.db_path)
+            defer_job(job["id"], "busy", retry_after_seconds=1, db_path=self.db_path, attempt_id=job["attempt_id"])
+            due = _parse(get_job(job["id"], db_path=self.db_path)["scheduled_for"])
+            with patch("lisan.tools.jobs._now", return_value=due):
+                _promote_ready_retry_wait_jobs(self.db_path)
+                job = claim_next_job("worker.test", db_path=self.db_path)
+        final = defer_job(job["id"], "busy", retry_after_seconds=1, db_path=self.db_path, attempt_id=job["attempt_id"])
         self.assertEqual(final["status"], "failed")
         self.assertIn(f"deferred {MAX_DEFERRALS} times", final["error"])
 

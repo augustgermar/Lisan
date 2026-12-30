@@ -347,15 +347,17 @@ def _persist_payload(job: dict[str, Any], payload: dict[str, Any], *, db_path: P
     from ..utils import json_dumps_stable
     from .db import connect
 
+    conn = connect(db_path)
     try:
-        conn = connect(db_path)
-        try:
-            conn.execute("UPDATE jobs SET payload_json = ? WHERE id = ?", (json_dumps_stable(payload), job.get("id")))
-            conn.commit()
-        finally:
-            conn.close()
-    except Exception:
-        pass
+        updated = conn.execute(
+            "UPDATE jobs SET payload_json = ? WHERE id = ? AND status = ? AND attempt_id IS ?",
+            (json_dumps_stable(payload), job.get("id"), job.get("status"), job.get("attempt_id")),
+        )
+        conn.commit()
+        if not updated.rowcount:
+            raise RuntimeError("plan attempt no longer owns its job row")
+    finally:
+        conn.close()
 
 
 def _execute_step(
