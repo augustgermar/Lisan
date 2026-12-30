@@ -7,6 +7,7 @@ from pathlib import Path
 from ..config import load_config
 from ..frontmatter import load_markdown
 from ..paths import sqlite_path, vault_root
+from .context_budget import RetrievalBlock, RetrievalPacket
 from .db import connect as _db_connect
 from .learned_edges import learned_edges_settings, learned_partners
 from .primer_index import assistant_display_name, principal_name
@@ -132,13 +133,19 @@ def assemble_context(
     include_quarantined: bool = False,
     include_operational: bool = False,
     lean: bool = False,
-) -> str:
+    budget_chars: int | None = None,
+) -> str | RetrievalPacket:
     """``lean`` is for callers that compose their own surrounding context
     (the conversation agent sends history, owner profile, and identity as
     separate sections): it skips everything this assembly would duplicate
     — the identity note, retrieval diagnostics, the query echo, the
     conversation thread, and the primer identity/style files — cutting
-    ~40% of per-turn volatile tokens with zero information loss."""
+    ~40% of per-turn volatile tokens with zero information loss.
+
+    A caller supplying ``budget_chars`` receives a structured packet; the
+    provider boundary applies that cap without splitting ranked records.
+    With no cap, keep the original plain-text API for CLI and tool callers.
+    """
     vault = vault or vault_root()
     db_path = db_path or sqlite_path()
     result = retrieve_context(query=query, domain=domain, arena=arena, vault=vault, db_path=db_path, conversation_id=conversation_id, include_quarantined=include_quarantined, include_operational=include_operational)
@@ -228,22 +235,24 @@ def assemble_context(
         ("## State", groups["state"]),
         ("## Relevant Records", groups["other"]),
     ]
+    structured = budget_chars is not None
+    prefix = "\n".join(sections).rstrip()
+    ranked = {item.id: rank for rank, item in enumerate(unique_loaded)}
+    records: list[RetrievalBlock] = []
+    if structured:
+        sections = []
     for heading, items in section_order:
+        if structured:
+            for item in items:
+                records.append(RetrievalBlock(heading, _assembled_record(item, vault, query, lean), ranked[item.id]))
+            continue
         sections.append(heading)
         if not items:
             sections.append("- None")
             sections.append("")
             continue
         for item in items:
-            path = vault / item.path
-            details = _format_item_detail(item, path, lean=lean, query=query, vault=vault)
-            # Every record carries its date: stored text may say "today" or
-            # "tomorrow" frozen at write time, and the reader can only
-            # resolve those against the record's own date.
-            stamp = _record_date(path)
-            if stamp:
-                details = details.rstrip() + f"\n- record_date: {stamp}"
-            sections.append(details)
+            sections.append(_assembled_record(item, vault, query, lean))
         sections.append("")
 
     self_beliefs = _relevant_self_beliefs(vault, query)
@@ -279,7 +288,18 @@ def assemble_context(
             sections.append(f"- {note}")
         sections.append("")
 
+    if structured:
+        return RetrievalPacket(prefix, tuple(records), "\n".join(sections).rstrip(), budget_chars)
     return "\n".join(sections).rstrip() + "\n"
+
+
+def _assembled_record(item: RetrievalItem, vault: Path, query: str, lean: bool) -> str:
+    path = vault / item.path
+    details = _format_item_detail(item, path, lean=lean, query=query, vault=vault)
+    # Stored text may say "today" or "tomorrow"; carry the date and provenance
+    # as part of the same indivisible record, never separately from the excerpt.
+    stamp = _record_date(path)
+    return details.rstrip() + f"\n- record_date: {stamp}" if stamp else details
 
 
 def retrieve_context(

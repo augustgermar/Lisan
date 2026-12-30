@@ -323,3 +323,26 @@ def test_codex_briefing_declares_write_boundary():
     assert "you are read-only" in prompt
     assert "identity-core.md" in prompt
     assert "READ-ONLY" in prompt
+
+
+def test_paged_tool_read_preserves_multibyte_boundaries_and_rejects_stale_revision(tmp_path):
+    import re
+
+    from lisan.tools.execution_tools import TOOLS, build_tool_handlers
+
+    path = tmp_path / "sample.txt"
+    data = "x" * 8191 + "☀" + "y" * 100
+    path.write_text(data, encoding="utf-8")
+    handler = build_tool_handlers(vault=tmp_path, config={})["read_file"]
+    schema = next(tool["parameters"] for tool in TOOLS if tool["name"] == "read_file")
+    assert {"offset_bytes", "revision"} <= schema["properties"].keys()
+    first = handler(path=str(path))
+    assert len(first.encode("utf-8")) < 8_500
+    first_text, continuation = first.rsplit("\n\n[More available;", 1)
+    next_offset, revision = re.search(r"next_offset_bytes=(\d+).*revision=([0-9a-f]+)", continuation).groups()
+    assert int(next_offset) == len(first_text.encode("utf-8")) == 8191
+    second = handler(path=str(path), offset_bytes=int(next_offset), revision=revision)
+    assert first_text + second.removesuffix("\n\n[End of file.]") == data
+
+    path.write_text(data + " changed", encoding="utf-8")
+    assert handler(path=str(path), offset_bytes=int(next_offset), revision=revision).startswith("Error: file changed")

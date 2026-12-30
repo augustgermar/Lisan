@@ -133,3 +133,22 @@ If identity looks wrong:
 2. Confirm that the response came from the identity rule, not from retrieval.
 3. Verify the vault is not an eval vault.
 4. Confirm the prompt includes the identity anchor in `prompts/advice_v1.md` and `prompts/interlocutor_v1.md`.
+
+### Prompt budgets and diagnostic text
+
+The conversation packer honors both `context.final_context_chars` and the
+effective provider window. Retrieved records are admitted whole, including their
+trust wrappers, dates and provenance. If mandatory retrieval framing and
+contradictions cannot fit, generation is rejected rather than dropping those
+constraints. The agent reports a stable budget-failure code without assuming
+that previously dispatched tools had no effects.
+
+A turn's diagnostic JSON records per-round component sizes with a correlation ID.
+The default `tracing.retain_text: false` also leaves owner text and provider
+exception messages out of new diagnostic JSON and SQLite trace records. Set that
+flag to `true` only if the additional text is needed for troubleshooting. It does
+not change the canonical transcript, existing traces, or other logs.
+
+The `read_file` tool returns at most 8 KiB of UTF-8 text per page plus a small
+continuation notice, which includes the next byte offset and the file revision
+needed for another page. A changed file must be read again from the start.
