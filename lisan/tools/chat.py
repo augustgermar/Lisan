@@ -326,6 +326,7 @@ def run_chat(
             domain_override=domain_override,
             db_path=db_path,
             approval_fn=_cli_approval_fn,
+            authenticated_owner_turn=sys.stdin.isatty(),
         )
 
         response = str(turn_result.get("response") or "").strip()
@@ -373,6 +374,7 @@ def _process_chat_turn(
     domain_override: str | None = None,
     db_path: Path | None = None,
     approval_fn=None,
+    authenticated_owner_turn: bool = False,
 ) -> dict[str, Any]:
 
     advice_history = advice_history if advice_history is not None else []
@@ -405,6 +407,14 @@ def _process_chat_turn(
         "error": None,
     }
     try:
+        if authenticated_owner_turn:
+            from .standing_instructions import edit_standing_instruction
+
+            edited = edit_standing_instruction(vault, text.strip(), owner_turn_id=turn_id)
+            if edited is not None:
+                result["response"] = edited
+                result["route"] = "standing_instruction_edit"
+                return result
         if classification.fast_path_used and classification.deterministic_response:
             record_inline_step("fast_path_response")
             result["response"] = classification.deterministic_response
@@ -438,6 +448,7 @@ def _process_chat_turn(
                 approval_fn=approval_fn,
                 queue_capture=not capture_suppressed,
                 capture_text=text,
+                owner_turn_id=turn_id if authenticated_owner_turn else None,
             ),
             agent_name=assistant_display_name(vault),
         )

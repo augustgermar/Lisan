@@ -21,7 +21,7 @@ from typing import Any
 
 from ..paths import vault_root
 from .freshness import file_line
-from .log import log_error
+from .log import get_logger, log_error
 from .narrative_state import conversation_history
 from .self_model import cached_capability_index
 from .tracing import record_inline_step, record_jobs_queued
@@ -45,6 +45,7 @@ def run_conversation_turn(
     approval_fn: Callable[[str, dict[str, Any]], bool] | None = None,
     queue_capture: bool = True,
     capture_text: str | None = None,
+    owner_turn_id: str | None = None,
 ) -> dict[str, Any]:
     """One conversational turn: transcript in, one agent call, transcript out,
     capture observed in the background.
@@ -187,6 +188,7 @@ def run_conversation_turn(
             tool_calls=tool_calls,
             conversation_id=conversation_id,
             db_path=db_path,
+            owner_turn_id=owner_turn_id,
         )
         if queued_job:
             queued.append(queued_job)
@@ -236,12 +238,19 @@ def _owner_profile(vault: Path) -> str:
         log_error(vault, "conversation.owner_profile roster load failed", exc)
     try:
         style = (vault / "primer" / "operating-style.md").read_text(encoding="utf-8")
-        marker = "## Standing instructions (captured live)"
-        if marker in style:
-            standing = style.split(marker, 1)[1].strip()
-            if standing:
-                parts.append("Standing instructions from the user about how to behave "
-                             "(honor these every turn):\n" + file_line(vault / "primer" / "operating-style.md", default_ttl_days=30) + "\n" + standing[:1200])
+        from .standing_instructions import render_standing_instructions
+
+        standing, omitted = render_standing_instructions(style)
+        if standing:
+            parts.append("Standing instructions from the user about how to behave "
+                         "(honor these every turn):\n" + file_line(
+                             vault / "primer" / "operating-style.md", default_ttl_days=30,
+                         ) + "\n" + standing)
+        if omitted:
+            get_logger(vault).info("conversation.standing_instructions.omitted count=%s ids=%s",
+                                   len(omitted), ",".join(omitted))
+    except FileNotFoundError:
+        pass
     except Exception as exc:
         log_error(vault, "conversation.owner_profile operating-style load failed", exc)
     parts.append(_self_identity_line(vault))
@@ -524,6 +533,7 @@ def _queue_observation(
     tool_calls: list[dict[str, Any]],
     conversation_id: str | None,
     db_path: Path | None,
+    owner_turn_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Memory capture as an observer: the exchange is finished; the pipeline
     extracts what to remember without the user waiting on it."""
@@ -543,6 +553,8 @@ def _queue_observation(
             "tool_calls_full": _full_tool_calls(tool_calls),
             "conversation_id": conversation_id,
         }
+        if owner_turn_id:
+            payload["owner_turn_id"] = owner_turn_id
         # Retried, not just best-effort: dropping this silently is a real
         # memory-capture loss (the turn is never seen again), not inert
         # telemetry — worth a few hundred ms of retry against transient

@@ -181,7 +181,12 @@ def assemble_context(
                 sections.append("PRINCIPAL_PROFILE (about the user, not about you):")
             else:
                 sections.append(f"## {rel}")
-            sections.append(path.read_text(encoding="utf-8").strip())
+            primer_text = path.read_text(encoding="utf-8")
+            if rel == "primer/operating-style.md":
+                from .standing_instructions import safely_render_operating_style
+
+                primer_text = safely_render_operating_style(primer_text)
+            sections.append(primer_text.strip())
             sections.append("")
 
     # Cross-conversation "Recent Activity" preamble.

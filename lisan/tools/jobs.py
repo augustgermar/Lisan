@@ -1599,6 +1599,7 @@ def _job_capture_observe(job: dict[str, Any], payload: dict[str, Any], job_type:
         db_path=db_path,
         observed_response=str(payload.get("response") or ""),
         observed_tool_calls=payload.get("tool_calls") if isinstance(payload.get("tool_calls"), list) else [],
+        owner_turn_id=payload.get("owner_turn_id") if isinstance(payload.get("owner_turn_id"), str) else None,
     )
     # Learning loop, step 1: freeze what this turn did (tool calls, skills
     # used) for the reviewer that comes later. Deterministic, no model call,

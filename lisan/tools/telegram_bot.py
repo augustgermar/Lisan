@@ -301,9 +301,17 @@ class TelegramBot:
         from .wake import hold_awake
 
         with hold_awake(f"telegram turn chat={chat_id}"):
-            self._handle_text(int(chat_id), text.strip())
+            # An access-list member is not necessarily the owner. Require
+            # a sole authorized user in a direct, original, unquoted message.
+            owner_turn = (chat.get("type") == "private" and int(chat_id) == int(user_id)
+                          and len(self.allowed_user_ids) == 1 and update.get("message") is message
+                          and not any(key in message for key in (
+                              "forward_origin", "forward_date", "is_automatic_forward", "via_bot",
+                              "reply_to_message", "external_reply", "quote", "sender_chat",
+                          )))
+            self._handle_text(int(chat_id), text.strip(), authenticated_owner_turn=owner_turn)
 
-    def _handle_text(self, chat_id: int, text: str) -> None:
+    def _handle_text(self, chat_id: int, text: str, *, authenticated_owner_turn: bool = False) -> None:
         state = self._state_for(chat_id)
         lowered = text.lower()
 
@@ -381,6 +389,7 @@ class TelegramBot:
                 domain_override=state.domain_override,
                 db_path=self.db_path,
                 approval_fn=self._approval_fn_for(chat_id),
+                authenticated_owner_turn=authenticated_owner_turn,
             )
         except Exception as exc:
             stop_typing()

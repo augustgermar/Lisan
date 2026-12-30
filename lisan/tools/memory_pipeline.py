@@ -25,7 +25,6 @@ from .record_factory import (
     supersede_record,
 )
 from .record_fanout import (
-    apply_behavioral_contracts,
     close_completed_open_loops,
     fanout_claims,
     fanout_decisions,
@@ -40,6 +39,7 @@ from .record_fanout import (
 from .reference_resolution import resolve_reference  # noqa: F401
 from .retrieval import retrieve_context
 from .self_model import cached_capability_index
+from .standing_instructions import apply_behavioral_contracts, explicit_owner_instruction
 from .tracing import record_inline_step
 from .transcripts import append_transcript, transcript_path_for
 from .writer_skeptic_graph import run_writer_skeptic_graph
@@ -95,6 +95,7 @@ def run_memory_pipeline(
     db_path: Path | None = None,
     observed_response: str | None = None,
     observed_tool_calls: list[dict[str, Any]] | None = None,
+    owner_turn_id: str | None = None,
 ) -> MemoryPipelineResult:
     # Observe mode (observed_response is not None): the conversation already
     # happened — the conversational agent answered and this pipeline runs in
@@ -113,6 +114,7 @@ def run_memory_pipeline(
     else:
         transcript_path = append_transcript(vault=vault, conversation_id=conversation_id, speaker=speaker, text=text)
     record_inline_step("memory_pipeline.transcript")
+    owner_text = text
     fw = scan_text(text, vault=vault)
     text = fw.text  # use sanitized version for all downstream agents
     prior_state = load_narrative_state(vault=vault, conversation_id=conversation_id)
@@ -130,6 +132,10 @@ def run_memory_pipeline(
     listener = routing.listener
     action = routing.action
     mode = routing.mode
+    if owner_turn_id and explicit_owner_instruction(owner_text) and owner_text == text:
+        # An authenticated explicit request must get to the existing Writer/
+        # Skeptic loop, even if the listener would otherwise skip the turn.
+        action, mode = "full", "extraction"
 
     if observe and action == "skip":
         # nothing memorable in this exchange — the observer writes nothing.
@@ -260,6 +266,7 @@ def run_memory_pipeline(
         max_revisions=2,
     )
     writer = dict(writer_core)
+    behavioral_proposals = writer
     # The graph resolves the terminal disposition structurally. Only an
     # explicit "approved" proceeds to evidence/claim/state fanout. A
     # "revision_exhausted" disposition (revisions spent, skeptic still wants
@@ -283,6 +290,7 @@ def run_memory_pipeline(
             **common_kwargs,
         )
         writer = _merge_writer_outputs(writer_core, writer_artifacts)
+        behavioral_proposals = writer
         writer = tokenize_principal_obj(writer, vault)
     draft_path = _write_draft(
         vault, text, transcript_path, listener, writer, skeptic, interlocutor,
@@ -301,10 +309,19 @@ def run_memory_pipeline(
         entities_touched = _create_entity_stubs(vault, writer, draft_rel, text, frequent_names=frequent_names, index_conn=index_conn)
         _create_relationship_edges(vault, writer, db_path=db_path, index_conn=index_conn)
         fanout_open_loops(vault, writer, draft_rel, source_text=text, index_conn=index_conn)
-        apply_behavioral_contracts(vault, writer, source_ref=draft_rel)
         fanout_decisions(vault, writer, draft_rel, source_text=text, index_conn=index_conn)
         claim_id_map: dict[str, str] = {}
         if skeptic_approved:
+            try:
+                apply_behavioral_contracts(
+                    vault, behavioral_proposals, owner_text=owner_text,
+                    owner_turn_id=owner_turn_id if owner_text == text else None,
+                    source_ref=draft_rel,
+                )
+            except (OSError, UnicodeError) as exc:
+                # Unexpected read or write errors leave the existing primer
+                # intact and the proposal in the draft for explicit review.
+                log_error(vault, "memory_pipeline.standing_instruction_not_activated", exc)
             # Evidence runs before claims so claim.supporting_evidence can be
             # resolved through evidence_id_map. Claims run before the
             # state update so the state can reference resolved claim IDs in future

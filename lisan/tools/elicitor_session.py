@@ -21,7 +21,6 @@ from .narrative_state import (
 )
 from .rebuild_index import open_index_connection
 from .record_fanout import (
-    apply_behavioral_contracts,
     close_completed_open_loops,
     fanout_claims,
     fanout_decisions,
@@ -267,7 +266,8 @@ Elicitor mode closure was detected.
         fanout_state_updates(vault, writer, draft_rel, index_conn=index_conn)
         fanout_open_loops(vault, writer, draft_rel, source_text=text, index_conn=index_conn)
         close_completed_open_loops(vault, text, draft_rel=draft_rel, index_conn=index_conn)
-        apply_behavioral_contracts(vault, writer, source_ref=draft_rel)
+        # This historical/narrative input has no single attributable owner
+        # span; keep candidate behavior contracts in the draft.
         fanout_decisions(vault, writer, draft_rel, source_text=text, index_conn=index_conn)
         index_conn.commit()
     finally:
