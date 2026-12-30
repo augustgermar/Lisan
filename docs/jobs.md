@@ -164,3 +164,33 @@ This keeps the queue small and predictable during normal chat use.
 Every claim has an attempt ID. Completion, failure, deferral and child-PID updates must use that ID from the original claim. A stale attempt cannot write the winning job row. A recurring terminal outcome records its next-run intent in the same SQLite transaction; restarting drains pending intents under stable job IDs. This does not undo tool effects or turn an uncertain transport acknowledgment into a delivery receipt.
 
 Upgrade with all workers stopped; do not mix versions that do and do not enforce attempt IDs. Back up the database before upgrading. The schema additions are nullable `jobs.attempt_id` and the derived pending `job_recurrences` table. For rollback, stop workers and reconcile pending recurrence intents before returning to older code, which cannot drain them. Do not restore a stale backup over newer runtime jobs without reconciliation. Running-job age remains a recovery heuristic, not a renewable lease.
+
+## Historical prompt outcome audit
+
+Use an explicitly selected **disposable snapshot** of the vault and its job
+database, kept as a sibling rather than inside the vault:
+
+```sh
+lisan jobs audit-outcomes --vault /path/to/copy/vault --db-path /path/to/copy/jobs.sqlite
+```
+
+This opens SQLite read-only and does not write reports to the vault, send
+messages, change jobs, reindex, or replay occurrences. Its JSON includes counts
+and local references, not prompt, diagnostic, or episode text. A legacy
+provider diagnostic is candidate evidence, not proof of external effects or
+proof that delivery succeeded. The audit joins an episode only by its exact
+`jobs:<id>` source reference; it does not guess a trace by timestamp or prompt.
+Missing, duplicate, quarantined, and hand-edited episodes are conflicts, not
+repair instructions.
+
+A proposed correction pins the original episode bytes and the source-row
+digest. Review the evidence before accepting even a neutral correction.
+There is intentionally no apply option. To rehearse on synthetic records, keep
+the original Markdown bytes, their digest, and the index recovery steps in a
+rollback manifest outside the indexed vault. Recheck the proposal immediately
+before changing the clone. Keep the same episode ID and path, preserve its
+original source reference, and record the correction ID and both digests.
+Reindex just that episode and refresh its pending embedding. Verify the new
+lexical and semantic views, re-run the read-only audit for idempotency, and
+restore the original file and refresh its indexes to rehearse rollback. Do
+not apply history changes to an owner vault without separate approval.
