@@ -1975,24 +1975,31 @@ def run_jobs_worker(
                 except Exception:
                     pass
         except Exception as exc:
+            job_type = str(job.get("job_type") or "")
+            # An infrastructure exception can follow an external effect. A
+            # scheduled turn/plan is not safe to replay just because it crashed.
+            retry_safe = job_type not in {"task.prompt", "plan.run"}
             updated = mark_job_failed(
-                job["id"], str(exc), retry=True, db_path=db_path, attempt_id=job["attempt_id"],
+                job["id"], str(exc), retry=retry_safe, db_path=db_path, attempt_id=job["attempt_id"],
             )
             processed.append(updated or get_job(job["id"], db_path=db_path) or job)
             if updated is not None:
                 failures.append(updated)
                 if updated["status"] == "failed":
                     _record_self_episode(vault, updated, db_path=db_path)
-                    from .escalation import escalate_terminal_failure
-
-                    escalate_terminal_failure(updated, str(exc), vault=vault, db_path=db_path)
-                    if str(job.get("job_type")) == "plan.run":
+                    if job_type == "plan.run":
                         from .plans import handle_terminal_failure
 
                         try:
                             handle_terminal_failure(updated, vault=vault, db_path=db_path)
                         except Exception:
                             pass
+                    else:
+                        from .escalation import escalate_terminal_failure
+
+                        escalate_terminal_failure(
+                            updated, str(exc), vault=vault, db_path=db_path, notify_only=not retry_safe,
+                        )
         if updated is not None:
             _drain_recurrences(db_path)
         if str(job.get("job_type")) == "agent.delegate":

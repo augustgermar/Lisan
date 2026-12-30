@@ -150,3 +150,20 @@ def test_cancellation_wins_against_failing_prompt(isolated, monkeypatch):
     assert jobs.get_job(key, db_path=db)["status"] == "canceled"
     assert not notices and not self_episodes.job_events(db)
     assert len(jobs.list_jobs(db_path=db)) == 1
+
+
+
+def test_plan_failure_after_tool_execution_is_not_replayed(isolated, monkeypatch):
+    vault, db, notices = isolated
+    calls = []
+    monkeypatch.setattr(chat, "_process_chat_turn", lambda **kw: calls.append(kw["text"]) or {"response": "done"})
+    monkeypatch.setattr(plans, "_report_to_memory", lambda *a, **kw: None)
+    monkeypatch.setattr(plans, "_record_learning", lambda *a, **kw: None)
+    monkeypatch.setattr("lisan.tools.run_ledger.finish_run", lambda *a, **kw: (_ for _ in ()).throw(OSError("ledger failure")))
+    monkeypatch.setattr(scheduler, "_deliver_owner_message", lambda text, **kw: notices.append(text))
+    plans.create_plan(goal="fixture", steps=[{"kind": "prompt", "description": "work"}], db_path=db)
+    jobs.run_jobs_worker(vault=vault, db_path=db)
+    [row] = jobs.list_jobs(db_path=db)
+    assert row["status"] == "failed"
+    assert len(calls) == len(notices) == 1
+    assert "Plan failed" in notices[0]

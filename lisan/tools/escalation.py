@@ -228,7 +228,7 @@ def escalate_terminal_failure(
 
         if notify_only:
             out["notified"] = _notify_owner(
-                f"⚠️ A scheduled prompt did not produce a response: {description}\n"
+                f"⚠️ A scheduled prompt failed: {description}\n"
                 f"Reason: {str(error)[:200]}. Earlier tool effects may be unknown. "
                 "I won't replay this occurrence.",
                 chat_id=chat_id,

@@ -150,7 +150,7 @@ def run_plan_step(
 
     A step failure ends the plan honestly — remaining steps are marked
     skipped, the owner gets the failure report. Infra-level exceptions still
-    propagate so the queue's own retry logic applies to the *same* step.
+    propagate so the queue records failure without replaying the step.
     """
     from .jobs import enqueue_job
 
