@@ -113,6 +113,14 @@ Current job handlers are thin wrappers around existing code paths:
 - `skeptic.review_pattern` reviews a pattern record
 - `writer.extract_turn` replays a turn through the existing capture path
 
+## Producer coverage
+
+`tests/test_job_producer_coverage.py` checks that each registered job type has
+a first-enqueue site in production Python or a documented exception. Retry or
+recurrence is not a first enqueue. Tests-only calls and handler/priority
+definitions do not count. If you add a new dynamic enqueue path, teach the
+test how to trace it to its source; remove any exception when wiring a producer.
+
 ## Stuck Jobs
 
 A running job is considered stuck if it has exceeded the queue timeout.
