@@ -61,10 +61,12 @@ class ConversationAgent(PromptAgent):
         # touches this envelope, so forcing every reply through a JSON
         # wrapper buys the pipeline nothing but stiffer language. The one
         # turn type that still needs structure alongside the words is an
-        # interpretation-protocol turn, where the deterministic IIP
-        # validator checks the "interpretation" object — so only request
-        # the schema then.
-        needs_schema = kwargs.get("interpretation_protocol") is not None
+        # interpretation or callback turn: IIP validates its object, and
+        # the drive uses a boolean to request deterministic rendering.
+        needs_schema = (
+            kwargs.get("interpretation_protocol") is not None
+            or kwargs.get("unresolved_thread") is not None
+        )
         # The owner's ceiling applied only to the interlocutor; this agent
         # always stopped at the hard-coded 10.
         conversation_cfg = (self.config or {}).get("conversation") or {}

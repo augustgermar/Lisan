@@ -225,16 +225,30 @@ class TelegramBot:
     def _call_api(self, method: str, params: dict[str, Any], *, timeout: float) -> dict[str, Any]:
         return _telegram_api(self.token, method, params, timeout=timeout)
 
-    def _send_message(self, chat_id: int, text: str, *, reply_markup: dict[str, Any] | None = None) -> None:
+    def _send_message(
+        self, chat_id: int, text: str, *, reply_markup: dict[str, Any] | None = None,
+        require_ack: bool = False,
+    ) -> bool:
         pieces = _chunk(text)
+        if not pieces:
+            return False
+        acknowledged = True
         for index, piece in enumerate(pieces):
             try:
                 params: dict[str, Any] = {"chat_id": chat_id, "text": piece}
                 if reply_markup is not None and index == len(pieces) - 1:
                     params["reply_markup"] = reply_markup
-                self._call_api("sendMessage", params, timeout=30)
+                result = self._call_api("sendMessage", params, timeout=30)
+                if result.get("ok") is not True:
+                    acknowledged = False
             except Exception as exc:  # network hiccup shouldn't kill the bot
                 log_error(self.vault, "telegram sendMessage failed", exc)
+                acknowledged = False
+            if require_ack and not acknowledged:
+                # The callback is last. Don't continue to it if an earlier
+                # response chunk was rejected or did not give us a receipt.
+                break
+        return acknowledged
 
     def _typing(self, chat_id: int) -> None:
         try:
@@ -390,6 +404,7 @@ class TelegramBot:
                 db_path=self.db_path,
                 approval_fn=self._approval_fn_for(chat_id),
                 authenticated_owner_turn=authenticated_owner_turn,
+                enable_drive_callback=True,
             )
         except Exception as exc:
             stop_typing()
@@ -398,19 +413,30 @@ class TelegramBot:
             return
 
         stop_typing()
-        response = str(result.get("response") or "").strip()
-        self._update_state_after_turn(state, result, text, response)
-        if not response:
-            # An empty response means the pipeline swallowed an error (it only
-            # sets result["error"] on the generic-exception path). Silence reads
-            # as the bot ignoring the user — always say what happened instead.
-            err = str(result.get("error") or "").strip()
-            response = (
-                f"Something went wrong handling that (it's logged): {err}"
-                if err else
-                "I couldn't produce a response to that one — the failure is logged."
-            )
-        self._send_message(chat_id, response)
+        callback = result.get("_drive_callback")
+        acknowledged = False
+        try:
+            response = str(result.get("response") or "").strip()
+            self._update_state_after_turn(state, result, text, response)
+            if not response:
+                # An empty response means the pipeline swallowed an error (it only
+                # sets result["error"] on the generic-exception path). Silence reads
+                # as the bot ignoring the user — always say what happened instead.
+                err = str(result.get("error") or "").strip()
+                response = (
+                    f"Something went wrong handling that (it's logged): {err}"
+                    if err else
+                    "I couldn't produce a response to that one — the failure is logged."
+                )
+            if callback:
+                acknowledged = self._send_message(chat_id, response, require_ack=True)
+            else:
+                self._send_message(chat_id, response)
+        finally:
+            if callback:
+                callback.finish(
+                    acknowledged=acknowledged, channel="telegram", reason="delivery_unacknowledged",
+                )
 
     def _handle_callback_query(self, callback: dict[str, Any]) -> None:
         """Handle durable confirmation buttons outside an approval wait."""

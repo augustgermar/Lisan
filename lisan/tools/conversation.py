@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,7 @@ def run_conversation_turn(
     queue_capture: bool = True,
     capture_text: str | None = None,
     owner_turn_id: str | None = None,
+    enable_drive_callback: bool = False,
 ) -> dict[str, Any]:
     """One conversational turn: transcript in, one agent call, transcript out,
     capture observed in the background.
@@ -54,11 +56,15 @@ def run_conversation_turn(
     ``queue_capture=False`` is the /forget contract: the exchange is answered
     but never handed to the memory pipeline. ``capture_text`` lets the caller
     give the pipeline the owner's original words (e.g. with the /remember
-    flag the heuristics key on) while the agent sees the stripped text."""
+    flag the heuristics key on) while the agent sees the stripped text.
+    An interactive caller opting into callbacks must finish the returned
+    reservation after channel acceptance or failure; it is never serialized.
+    """
     from ..agents.conversation import ConversationAgent
 
     vault = vault or vault_root()
     record_inline_step("conversation.turn")
+    observed_at = datetime.now(UTC).isoformat()
     append_transcript(vault=vault, conversation_id=conversation_id, speaker="USER", text=text)
 
     # Fail visibly if the transcript write succeeded but the conversation
@@ -82,21 +88,6 @@ def run_conversation_turn(
     profile = _owner_profile(vault)
     self_story = _self_story_context(vault, text)
     active_focus = _active_ingestion_context(vault)
-
-    # Session open is the drive system's single delivery seam (v1 action
-    # budget): a fresh conversation may carry at most one question-phrased
-    # callback. The user's turn is already in the transcript by now, so
-    # "open" means this conversation holds exactly that one turn. The drive
-    # must never break a conversation turn.
-    unresolved_thread = None
-    try:
-        # `persisted` was read just above, after this turn was appended.
-        if persisted is not None and len(persisted) <= 1:
-            from .drive import session_open_callback
-
-            unresolved_thread = session_open_callback(vault, conversation_id)
-    except Exception as exc:
-        log_error(vault, "conversation.drive_callback", exc)
 
     # WO-GROUND Seam A: on a self-referential turn the model does not get to
     # choose whether to consult ground truth — the truth is already in front
@@ -126,79 +117,123 @@ def run_conversation_turn(
     except Exception as exc:
         log_error(vault, "conversation.interpretation_detect", exc)
 
-    agent = ConversationAgent(vault=vault)
-    record_inline_step("conversation.agent")
+    # Only an interactive caller that can acknowledge delivery may request
+    # a callback. Prior unanswered USER turns (e.g. provider failure) do not
+    # disqualify a session whose first answer has not yet been generated.
+    reservation = None
+    if enable_drive_callback and persisted is not None and persisted and all(
+        turn.get("speaker") == "USER" for turn in persisted
+    ):
+        try:
+            from .drive import session_open_callback
 
-    # Section order is cache order (render_input preserves kwargs order):
-    # stable blocks first (capabilities, owner profile), volatile last
-    # (retrieval, the growing conversation, and the minute-resolution
-    # clock) — so a provider's prefix cache survives across turns instead
-    # of missing on the first volatile byte. validator_feedback, when a
-    # regeneration needs it, appends after everything.
-    def _call_agent(validator_feedback: str | None = None) -> dict[str, Any]:
-        return agent.run_json(
-            json.dumps({"user_message": text}, indent=2, ensure_ascii=True),
-            significance="medium",
-            provider=provider,
-            model=model,
-            provider_error_mode="raise",
-            capabilities=cached_capability_index(),
-            owner_profile=profile or None,
-            retrieved_context=context or None,
-            self_story=self_story or None,
-            recent_ingestion=active_focus or None,
-            ground_truth=ground_truth,
-            interpretation_protocol=interpretation_directive,
-            unresolved_thread=unresolved_thread,
-            conversation=history or None,
-            today=_today_line(),
-            validator_feedback=validator_feedback,
-            db_path=db_path,
-            conversation_id=conversation_id,
-            approval_fn=approval_fn,
-        )
+            reservation = session_open_callback(vault, conversation_id)
+        except Exception as exc:
+            log_error(vault, "conversation.drive_callback", exc)
+    unresolved_thread = reservation.question if reservation else None
 
-    out = _call_agent()
-    if interpretation_directive is not None:
-        out = _enforce_interpretation_protocol(
-            out, _call_agent, text=text, vault=vault, db_path=db_path,
-        )
-    response = str(out.get("response") or "").strip()
-    tool_calls = list(getattr(agent, "last_tool_calls", []) or [])
-    if not response:
-        log_error(vault, "conversation.empty_response", ValueError(f"empty response for: {text[:120]!r}"))
-        retry_out = _call_agent()
-        response = str(retry_out.get("response") or "").strip()
-        tool_calls = list(getattr(agent, "last_tool_calls", []) or [])
-        if not response:
-            log_error(vault, "conversation.empty_response_retry", ValueError(f"retry also empty for: {text[:120]!r}"))
-            response = (
-                "I wasn't able to process that — can you try again?"
+    handed_off = False
+    release_reason = "turn_failed"
+    try:
+        agent = ConversationAgent(vault=vault)
+        record_inline_step("conversation.agent")
+
+        # Section order is cache order (render_input preserves kwargs order):
+        # stable blocks first (capabilities, owner profile), volatile last
+        # (retrieval, the growing conversation, and the minute-resolution
+        # clock) — so a provider's prefix cache survives across turns instead
+        # of missing on the first volatile byte. validator_feedback, when a
+        # regeneration needs it, appends after everything.
+        def _call_agent(validator_feedback: str | None = None) -> dict[str, Any]:
+            return agent.run_json(
+                json.dumps({"user_message": text}, indent=2, ensure_ascii=True),
+                significance="medium",
+                provider=provider,
+                model=model,
+                provider_error_mode="raise",
+                capabilities=cached_capability_index(),
+                owner_profile=profile or None,
+                retrieved_context=context or None,
+                self_story=self_story or None,
+                recent_ingestion=active_focus or None,
+                ground_truth=ground_truth,
+                interpretation_protocol=interpretation_directive,
+                unresolved_thread=unresolved_thread,
+                conversation=history or None,
+                today=_today_line(),
+                validator_feedback=validator_feedback,
+                db_path=db_path,
+                conversation_id=conversation_id,
+                approval_fn=approval_fn,
             )
 
-    append_transcript(vault=vault, conversation_id=conversation_id, speaker="LISAN", text=response)
+        out = _call_agent()
+        if interpretation_directive is not None:
+            out = _enforce_interpretation_protocol(
+                out, _call_agent, text=text, vault=vault, db_path=db_path,
+            )
+        response = str(out.get("response") or "").strip()
+        tool_calls = list(getattr(agent, "last_tool_calls", []) or [])
+        if not response:
+            log_error(vault, "conversation.empty_response", ValueError(f"empty response for: {text[:120]!r}"))
+            out = _call_agent()
+            response = str(out.get("response") or "").strip()
+            tool_calls = list(getattr(agent, "last_tool_calls", []) or [])
+            if not response:
+                out = {}  # fallback prose is not an eligible callback response
+                log_error(vault, "conversation.empty_response_retry", ValueError(f"retry also empty for: {text[:120]!r}"))
+                response = (
+                    "I wasn't able to process that — can you try again?"
+                )
 
-    queued: list[dict[str, Any]] = []
-    if queue_capture:
-        queued_job = _queue_observation(
-            vault=vault,
-            text=capture_text or text,
-            response=response,
-            tool_calls=tool_calls,
-            conversation_id=conversation_id,
-            db_path=db_path,
-            owner_turn_id=owner_turn_id,
-        )
-        if queued_job:
-            queued.append(queued_job)
-            record_jobs_queued(1)
+        if reservation:
+            # Providers may echo the supplied question despite the contract.
+            # Do not show an exact echoed line unless the structured opt-in is
+            # present; render that line ourselves at most once.
+            response = "\n".join(
+                line for line in response.splitlines() if line.strip() != reservation.question
+            ).strip()
+            if not response:
+                response = "I wasn't able to process that — can you try again?"
+                out = {}
+        append_transcript(vault=vault, conversation_id=conversation_id, speaker="LISAN", text=response)
 
-    return {
-        "response": response,
-        "route": "conversation",
-        "tool_calls": tool_calls,
-        "queued_jobs": queued,
-    }
+        queued: list[dict[str, Any]] = []
+        if queue_capture:
+            queued_job = _queue_observation(
+                vault=vault,
+                text=capture_text or text,
+                response=response,
+                observed_at=observed_at,
+                owner_turn_id=owner_turn_id,
+                tool_calls=tool_calls,
+                conversation_id=conversation_id,
+                db_path=db_path,
+            )
+            if queued_job:
+                queued.append(queued_job)
+                record_jobs_queued(1)
+
+        result = {
+            "response": response,
+            "route": "conversation",
+            "tool_calls": tool_calls,
+            "queued_jobs": queued,
+        }
+        release_reason = "omitted" if out else "empty_generation"
+        if reservation and out.get("include_drive_callback") is True:
+            release_reason = "not_rendered"
+            try:
+                result["response"] = reservation.render(response)
+            except Exception as exc:
+                log_error(vault, "conversation.drive_callback render failed", exc)
+            if reservation.included:
+                result["_drive_callback"] = reservation
+                handed_off = True
+        return result
+    finally:
+        if reservation and not handed_off:
+            reservation.finish(reason=release_reason)
 
 
 def _today_line() -> str:
@@ -532,6 +567,7 @@ def _queue_observation(
     conversation_id: str | None,
     db_path: Path | None,
     owner_turn_id: str | None = None,
+    observed_at: str | None = None,
 ) -> dict[str, Any] | None:
     """Memory capture as an observer: the exchange is finished; the pipeline
     extracts what to remember without the user waiting on it."""
@@ -543,6 +579,7 @@ def _queue_observation(
             "vault": str(vault),
             "text": text,
             "response": response,
+            "turn_observed_at": observed_at,
             "tool_calls": _compact_tool_calls(tool_calls),
             # For the learning loop only: the pipeline above reads the compact
             # form (it goes into a prompt), but what an executor reported back is

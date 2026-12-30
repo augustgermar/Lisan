@@ -289,6 +289,36 @@ def test_owner_clarification_records_transcript_provenance_and_closes_loop():
         tmp.cleanup()
 
 
+def test_owner_reply_requires_observation_after_new_inquiry_acknowledgment():
+    tmp, root, vault, entity = _env()
+    try:
+        loop = _loop(vault)
+        doc = load_markdown(loop)
+        write_markdown(loop, {
+            **doc.frontmatter,
+            "next_action": "ask_owner",
+            "owner_question": "Who is Ruth Varga to Dana?",
+            "owner_inquiry_conversation_id": "conversation-1",
+            "owner_inquiry_delivered_at": "2026-08-16T18:00:02+00:00",
+            "enrichment_deficit_id": "ruth.relationship",
+            "enrichment_entity_path": str(entity),
+        }, doc.body)
+        request = dict(
+            vault=vault, text="Ruth Varga is Dana's mother.", conversation_id="conversation-1",
+            db_path=root / "lisan.sqlite",
+        )
+        assert resolve_owner_clarification(**request, observed_at="2026-08-16T18:00:01+00:00") is None
+        assert resolve_owner_clarification(**request) is None
+        assert load_markdown(loop).frontmatter["status"] == "active"
+
+        # Equivalent instants compare even with a different offset.
+        result = resolve_owner_clarification(**request, observed_at="2026-08-16T11:00:03-07:00")
+        assert result["terminal_outcome"] == "resolved_by_owner"
+        assert load_markdown(loop).frontmatter["owner_response_class"] == "fact"
+    finally:
+        tmp.cleanup()
+
+
 def test_owner_boundary_closes_without_writing_a_fact():
     tmp, root, vault, entity = _env()
     try:

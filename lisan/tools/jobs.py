@@ -1587,6 +1587,7 @@ def _job_capture_observe(job: dict[str, Any], payload: dict[str, Any], job_type:
         vault=vault,
         text=text,
         conversation_id=payload.get("conversation_id"),
+        observed_at=payload.get("turn_observed_at"),
         transcript_path=vault / "transcripts" / f"{today_iso()}.md",
         db_path=db_path,
     )
