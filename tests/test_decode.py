@@ -154,7 +154,7 @@ class DecodeContextTests(DecodeBase):
 
 class PromptAndWiringTests(DecodeBase):
     def test_conversation_prompt_carries_the_discipline(self):
-        raw = (Path(__file__).resolve().parents[1] / "prompts" / "conversation_v1.md").read_text(encoding="utf-8")
+        raw = (Path(__file__).resolve().parents[1] / "lisan" / "prompt_templates" / "conversation_v1.md").read_text(encoding="utf-8")
         prompt = " ".join(raw.split())
         self.assertIn("READINGS, never a verdict", prompt)
         self.assertIn("decode_message", prompt)

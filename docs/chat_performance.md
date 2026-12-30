@@ -132,7 +132,7 @@ If identity looks wrong:
 1. Check the trace to confirm whether the turn used fast path.
 2. Confirm that the response came from the identity rule, not from retrieval.
 3. Verify the vault is not an eval vault.
-4. Confirm the prompt includes the identity anchor in `prompts/advice_v1.md` and `prompts/interlocutor_v1.md`.
+4. Confirm the prompt includes the identity anchor in `lisan/prompt_templates/advice_v1.md` and `lisan/prompt_templates/interlocutor_v1.md`.
 
 ### Prompt budgets and diagnostic text
 

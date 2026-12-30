@@ -577,7 +577,7 @@ The brief is a volatile briefing document, not a manually maintained note.
 
 ## Prompt And Schema Contracts
 
-Prompts live in `prompts/` and are versioned.
+Prompts live in `lisan/prompt_templates/` and are versioned.
 
 Schemas live in `lisan/schemas/` and are used by:
 

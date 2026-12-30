@@ -172,7 +172,7 @@ def test_execute_task_tool_description_mentions_lisan_cli_commands() -> None:
 
 
 def test_interlocutor_prompt_strongly_prefers_action_first_rules() -> None:
-    prompt_path = Path("prompts/interlocutor_v1.md")
+    prompt_path = Path("lisan/prompt_templates/interlocutor_v1.md")
     text = prompt_path.read_text(encoding="utf-8")
     assert "CRITICAL RESPONSE RULE" in text
     assert "When the user asks you to SHOW, READ, LIST, or DISPLAY a file or directory" in text
