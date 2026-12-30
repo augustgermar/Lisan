@@ -26,9 +26,8 @@ from .record_factory import (
 )
 from .record_fanout import (
     close_completed_open_loops,
-    fanout_claims,
     fanout_decisions,
-    fanout_evidence,
+    fanout_evidence_and_claims,
     fanout_knowledge,
     fanout_open_loops,
     fanout_state_updates,
@@ -322,12 +321,9 @@ def run_memory_pipeline(
                 # Unexpected read or write errors leave the existing primer
                 # intact and the proposal in the draft for explicit review.
                 log_error(vault, "memory_pipeline.standing_instruction_not_activated", exc)
-            # Evidence runs before claims so claim.supporting_evidence can be
-            # resolved through evidence_id_map. Claims run before the
-            # state update so the state can reference resolved claim IDs in future
-            # passes.
-            evidence_id_map = fanout_evidence(vault, writer, transcript_path, draft_rel, index_conn=index_conn)
-            claim_id_map = fanout_claims(vault, writer, draft_rel, db_path=db_path, evidence_id_map=evidence_id_map, index_conn=index_conn) or {}
+            claim_id_map = fanout_evidence_and_claims(
+                vault, writer, transcript_path, draft_rel, db_path=db_path, index_conn=index_conn,
+            )
             fanout_state_updates(vault, writer, draft_rel, index_conn=index_conn)
             fanout_knowledge(vault, writer, draft_rel, index_conn=index_conn)
             # Closing an owner's open loop is an interpretation ("this turn

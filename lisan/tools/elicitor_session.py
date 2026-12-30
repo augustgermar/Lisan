@@ -22,9 +22,8 @@ from .narrative_state import (
 from .rebuild_index import open_index_connection
 from .record_fanout import (
     close_completed_open_loops,
-    fanout_claims,
     fanout_decisions,
-    fanout_evidence,
+    fanout_evidence_and_claims,
     fanout_open_loops,
     fanout_state_updates,
 )
@@ -259,10 +258,7 @@ Elicitor mode closure was detected.
     draft_rel = str(path.relative_to(vault))
     index_conn = open_index_connection(db_path)
     try:
-        # Evidence runs before claims so claim.supporting_evidence can be resolved
-        # through evidence_id_map — mirrors the extraction path fanout order.
-        evidence_id_map = fanout_evidence(vault, writer, transcript_path, draft_rel, index_conn=index_conn)
-        fanout_claims(vault, writer, draft_rel, evidence_id_map=evidence_id_map, db_path=db_path, index_conn=index_conn)
+        fanout_evidence_and_claims(vault, writer, transcript_path, draft_rel, db_path=db_path, index_conn=index_conn)
         fanout_state_updates(vault, writer, draft_rel, index_conn=index_conn)
         fanout_open_loops(vault, writer, draft_rel, source_text=text, index_conn=index_conn)
         close_completed_open_loops(vault, text, draft_rel=draft_rel, index_conn=index_conn)

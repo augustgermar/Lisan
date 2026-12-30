@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from lisan.frontmatter import load_markdown, write_markdown
 from lisan.paths import ensure_repo_layout, vault_root
@@ -39,6 +40,96 @@ class EvidenceClaimTests(unittest.TestCase):
             if field in updated and updated[field] is not None:
                 updated[field] = backdate
         write_markdown(path, updated, doc.body)
+
+    def test_capture_evidence_keeps_valid_targets_when_a_claim_is_still_pending(self) -> None:
+        from lisan.tools.record_fanout import fanout_evidence
+
+        with patch.dict("os.environ", {"LISAN_TEST_RAW_RECORD_WRITES": "0"}):
+            existing = new_claim(self.vault, "The synthetic control exists.", claim_class="observation")
+            existing_id = self._frontmatter(existing.path)["id"]
+            draft = self.vault / "drafts" / "synthetic.md"
+            draft.write_text("# Invented draft", encoding="utf-8")
+            transcript = self.vault / "transcripts" / "synthetic.md"
+            transcript.write_text("# Invented transcript", encoding="utf-8")
+            item = {"title": "Synthetic evidence", "linked_claims": [existing_id, "A planned same turn claim."]}
+            evidence_ids = fanout_evidence(
+                self.vault, {"evidence_to_create": [item]}, transcript, "drafts/synthetic.md"
+            )
+            self.assertIn("Synthetic evidence", evidence_ids)
+            evidence = next((self.vault / "evidence" / "records").glob("*.md"))
+            self.assertEqual(self._frontmatter(evidence)["linked_claims"], [existing_id])
+
+    def test_forward_evidence_links_are_reviewable_and_idempotent_under_strict_writes(self) -> None:
+        import json
+        from contextlib import closing
+
+        from lisan.frontmatter import dump_markdown
+        from lisan.tools.rebuild_index import index_single_record, open_index_connection
+        from lisan.tools.record_fanout import fanout_evidence_and_claims
+
+        with patch.dict("os.environ", {"LISAN_TEST_RAW_RECORD_WRITES": "0"}):
+            draft = self.vault / "drafts" / "2026-07-01-synthetic.md"
+            existing = new_claim(self.vault, "A prior control recorded a value.", claim_class="observation")
+            existing_id = self._frontmatter(existing.path)["id"]
+            entity = self.vault / "entities" / "things" / "instrument.md"
+            entity.parent.mkdir(parents=True, exist_ok=True)
+            entity.write_text(dump_markdown({"type": "entity", "id": "entity.instrument"}, "# Instrument"),
+                              encoding="utf-8")
+            transcript = self.vault / "transcripts" / "synthetic.md"
+            transcript.write_text("# Invented transcript", encoding="utf-8")
+            writer = {
+                "claims_to_create": [
+                    {"title": "Same-turn reading", "claim_text": "The invented instrument reported a value.",
+                     "supporting_evidence": ["Synthetic calibration evidence"], "claim_class": "observation"},
+                    {"title": "Ambiguous title", "claim_text": "The first invented control was green."},
+                    {"title": "Ambiguous title", "claim_text": "The second invented control was blue."},
+                ],
+                "evidence_to_create": [{
+                    "title": "Synthetic calibration evidence",
+                    "artifact_ref": "entities/things/instrument.md",
+                    "linked_claims": [existing_id, "Same-turn reading", "Ambiguous title",
+                                      "Unrelated prose is not a reference."],
+                    "linked_episodes": ["drafts/2026-07-01-synthetic.md"],
+                }],
+            }
+            draft.write_text(dump_markdown(
+                {"type": "draft", "id": "draft.synthetic"},
+                "# Writer" + chr(10) * 2 + json.dumps(writer),
+            ), encoding="utf-8")
+            rel = draft.relative_to(self.vault).as_posix()
+            conn = open_index_connection(self.db_path)
+            with closing(conn):
+                index_single_record(existing.path, self.vault, conn)
+                index_single_record(entity, self.vault, conn)
+                conn.commit()
+                ids = fanout_evidence_and_claims(self.vault, writer, transcript, rel, index_conn=conn)
+                forward_id = ids["Same-turn reading"]
+                evidence = next((self.vault / "evidence" / "records").glob("*.md"))
+                fm = self._frontmatter(evidence)
+                evidence_id = fm["id"]
+                self.assertEqual(fm["source_draft"], rel)
+                self.assertEqual(fm["linked_claims"], [existing_id, forward_id])
+                self.assertEqual(fm["linked_episodes"], [])
+                self.assertEqual(fm["links"], ["entity.instrument", existing_id, forward_id])
+                report = self._frontmatter(draft)["pending_evidence_graph_references"]
+                self.assertEqual(report, [{"evidence_id": evidence_id, "writer_entry": 0, "claims": 2, "episodes": 1}])
+                evidence_bytes, draft_bytes = evidence.read_bytes(), draft.read_bytes()
+                with patch("lisan.tools.record_factory.today_iso", return_value="2026-07-02"):
+                    fanout_evidence_and_claims(self.vault, writer, transcript, rel, index_conn=conn)
+                self.assertEqual(evidence.read_bytes(), evidence_bytes)
+                self.assertEqual(draft.read_bytes(), draft_bytes)
+                self.assertEqual(len(list(evidence.parent.glob("*.md"))), 1)
+                self.assertEqual(len(list((self.vault / "claims").glob("*.md"))), 4)
+                self.assertTrue(evidence.name.startswith("2026-07-01-"))
+                claims = conn.execute("""
+                    SELECT l.target_id FROM links l JOIN files f ON f.id = l.target_id
+                    WHERE l.source_id = ? AND relationship_type = 'links_claim' ORDER BY l.target_id
+                """, (evidence_id,)).fetchall()
+                self.assertEqual([row[0] for row in claims], sorted([existing_id, forward_id]))
+                support = conn.execute("""
+                    SELECT target_id FROM links WHERE source_id = ? AND relationship_type = 'supports'
+                """, (forward_id,)).fetchall()
+                self.assertEqual([row[0] for row in support], [evidence_id])
 
     def test_neutral_email_limits_hostile_interpretation(self) -> None:
         evidence = new_evidence(
@@ -228,6 +319,10 @@ class EvidenceClaimTests(unittest.TestCase):
         result = run_analyst_scan(vault=self.vault, provider="mock")
         self.assertTrue(result.pattern_paths)
         self.assertTrue(result.review_paths)
+        self.assertCountEqual(
+            self._frontmatter(result.report_path)["links"],
+            [self._frontmatter(path)["id"] for path in result.pattern_paths + result.review_paths],
+        )
         for pattern_path in result.pattern_paths:
             self._backdate_record(pattern_path, days=10)
             pattern = load_markdown(pattern_path).frontmatter
@@ -276,20 +371,22 @@ class EvidenceClaimTests(unittest.TestCase):
         self.assertEqual(state_fm["domain_primary"], "environmental")
 
     def test_pattern_without_counterexample_search_is_blocked_from_dreamer(self) -> None:
-        pattern = new_pattern(
-            vault=self.vault,
-            pattern_type="work_loop",
-            hypothesis="Work visibility keeps recurring in the same way.",
-            supporting_records=["e1", "e2", "e3"],
-            counterexamples=["No explicit counterexamples found in the scanned records."],
-            alternative_explanations=["Visibility may be increasing because of routine team coordination."],
-            confidence=0.82,
-            status="skeptic_reviewed",
-            counterexample_search={"performed": False, "search_terms": ["visibility"], "result_summary": "Not run", "counterexamples": []},
-            strength_override=False,
-            integration_override={"enabled": False, "reason": "", "approved_by": ""},
-        )
-        self._backdate_record(pattern.path, days=10)
+        # Intentionally invalid legacy input: only fixture construction bypasses writes.
+        with patch.dict("os.environ", {"LISAN_TEST_RAW_RECORD_WRITES": "1"}):
+            pattern = new_pattern(
+                vault=self.vault,
+                pattern_type="work_loop",
+                hypothesis="Work visibility keeps recurring in the same way.",
+                supporting_records=["e1", "e2", "e3"],
+                counterexamples=["No explicit counterexamples found in the scanned records."],
+                alternative_explanations=["Visibility may be increasing because of routine team coordination."],
+                confidence=0.82,
+                status="skeptic_reviewed",
+                counterexample_search={"performed": False, "search_terms": ["visibility"], "result_summary": "Not run", "counterexamples": []},
+                strength_override=False,
+                integration_override={"enabled": False, "reason": "", "approved_by": ""},
+            )
+            self._backdate_record(pattern.path, days=10)
         review = new_skeptical_review(
             vault=self.vault,
             reviewed_record_id=self._frontmatter(pattern.path)["id"],
@@ -340,19 +437,21 @@ class EvidenceClaimTests(unittest.TestCase):
         self.assertIn("age<7d", blocked_text)
 
     def test_diagnostic_language_fails_validation(self) -> None:
-        new_pattern(
-            vault=self.vault,
-            pattern_type="other",
-            hypothesis="This is a narcissistic pattern.",
-            supporting_records=["a", "b", "c"],
-            counterexamples=["No explicit counterexamples found in the scanned records."],
-            alternative_explanations=["The wording may be imprecise."],
-            confidence=0.8,
-            status="candidate",
-            counterexample_search={"performed": True, "search_terms": ["narcissistic"], "result_summary": "Counterexample search performed.", "counterexamples": ["No explicit counterexamples found in the scanned records."]},
-            strength_override=False,
-            integration_override={"enabled": False, "reason": "", "approved_by": ""},
-        )
+        # Intentionally invalid legacy input: only fixture construction bypasses writes.
+        with patch.dict("os.environ", {"LISAN_TEST_RAW_RECORD_WRITES": "1"}):
+            new_pattern(
+                vault=self.vault,
+                pattern_type="other",
+                hypothesis="This is a narcissistic pattern.",
+                supporting_records=["a", "b", "c"],
+                counterexamples=["No explicit counterexamples found in the scanned records."],
+                alternative_explanations=["The wording may be imprecise."],
+                confidence=0.8,
+                status="candidate",
+                counterexample_search={"performed": True, "search_terms": ["narcissistic"], "result_summary": "Counterexample search performed.", "counterexamples": ["No explicit counterexamples found in the scanned records."]},
+                strength_override=False,
+                integration_override={"enabled": False, "reason": "", "approved_by": ""},
+            )
         report = validate_vault(self.vault)
         self.assertFalse(report.ok)
         self.assertTrue(any("diagnostic or pathologizing language" in issue.message for issue in report.issues))

@@ -926,6 +926,9 @@ def new_evidence(
     review_after: str | None = None,
     batch_id: str | None = None,
     content_trust: str = "trusted",
+    source_draft: str | None = None,
+    source_draft_entry: int | None = None,
+    graph_artifact_ids: list[str] | None = None,
 ) -> CreatedRecord:
     today = record_date or today_iso()
     safe_slug = slugify(title)
@@ -933,8 +936,8 @@ def new_evidence(
     if record_path.exists():
         raise FileExistsError(record_path)
 
-    artifact_links = []
-    if artifact_ref and "://" not in artifact_ref:
+    artifact_links = list(graph_artifact_ids or [])
+    if graph_artifact_ids is None and artifact_ref and "://" not in artifact_ref:
         artifact_links.append(artifact_ref)
     source_type = normalize_evidence_source_type(source_type)
     sensitivity = normalize_evidence_sensitivity(sensitivity)
@@ -959,6 +962,7 @@ def new_evidence(
         "review_after": review_after or today,
         "source_type": source_type,
         "source_uri": source_uri,
+        **({"source_draft": source_draft, "source_draft_entry": source_draft_entry} if source_draft else {}),
         "artifact_ref": artifact_ref,
         "artifact_hash": artifact_hash,
         "timestamp_of_artifact": timestamp_of_artifact,

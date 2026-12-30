@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,8 @@ from .record_factory import (
     normalize_state_category,
     upsert_state,
 )
+from .record_refs import ReferenceIndex, build_reference_index, canonicalize_references
+from .record_refs import resolve_reference as resolve_graph_reference
 from .reference_resolution import normalize_text, resolve_reference
 
 # ── Reference resolution (claim IDs) ─────────────────────────────────────────
@@ -929,12 +932,47 @@ def _supersede_matching_decisions(
 
 # ── Shared fanout: evidence ───────────────────────────────────────────────────
 
+@dataclass(frozen=True)
+class _PendingEvidenceLinks:
+    path: Path
+    evidence_id: str
+    entry_index: int
+    claims: tuple[str, ...]
+    episodes: tuple[str, ...]
+
+
+def _capture_record_date(draft_rel: str) -> str | None:
+    # Both capture entry points create dated draft filenames. Replaying a
+    # batch after midnight uses its original date, not the retry date.
+    try:
+        return date.fromisoformat(Path(draft_rel).name[:10]).isoformat()
+    except ValueError:
+        return None
+
+
+def _graph_references_by_type(
+    values: Any, vault: Path, refs: ReferenceIndex, target_type: str,
+) -> tuple[list[str], list[str]]:
+    resolved: list[str] = []
+    pending: list[str] = []
+    for raw in listify(values):
+        target = resolve_graph_reference(raw, vault, refs).target
+        if target.startswith(f"{target_type}.") and target in refs.ids:
+            if target not in resolved:
+                resolved.append(target)
+        elif raw not in pending:
+            pending.append(raw)
+    return resolved, pending
+
+
 def fanout_evidence(
     vault: Path,
     writer: dict[str, Any],
     transcript_path: Path,
     draft_rel: str,
     index_conn: sqlite3.Connection | None = None,
+    *,
+    pending: list[_PendingEvidenceLinks] | None = None,
 ) -> dict[str, str]:
     """Create evidence records and return a title→evidence_id map.
 
@@ -942,10 +980,13 @@ def fanout_evidence(
     resolve `supporting_evidence` strings expressed as evidence titles.
     """
     evidence_items = writer.get("evidence_to_create") or []
+    if not evidence_items:
+        return {}
+    refs = build_reference_index(vault)
     transcript_rel = str(transcript_path.relative_to(vault))
     entity_names = _entity_canonical_names(writer)
     evidence_id_map: dict[str, str] = {}
-    for entry in evidence_items:
+    for entry_index, entry in enumerate(evidence_items):
         if not isinstance(entry, dict):
             continue
         title = str(entry.get("title") or entry.get("summary") or "").strip()
@@ -957,13 +998,21 @@ def fanout_evidence(
             text=f"{title} {entry.get('summary') or ''}",
             entity_names=entity_names,
         )
+        claim_ids, pending_claims = _graph_references_by_type(entry.get("linked_claims"), vault, refs, "claim")
+        episode_ids, pending_episodes = _graph_references_by_type(entry.get("linked_episodes"), vault, refs, "episode")
+        artifact_ref = str(entry.get("artifact_ref") or transcript_rel)
+        artifact_ids, _ = canonicalize_references([artifact_ref], vault, refs)
         try:
             created = new_evidence(
                 vault=vault,
                 title=title,
                 source_type=str(entry.get("source_type") or "manual_note").strip(),
                 source_uri=str(entry.get("source_uri") or transcript_rel),
-                artifact_ref=str(entry.get("artifact_ref") or transcript_rel),
+                artifact_ref=artifact_ref,
+                record_date=_capture_record_date(draft_rel),
+                graph_artifact_ids=artifact_ids,
+                source_draft=draft_rel or None,
+                source_draft_entry=entry_index,
                 artifact_hash=str(entry.get("artifact_hash") or "").strip() or None,
                 timestamp_of_artifact=str(entry.get("timestamp_of_artifact") or "").strip() or None,
                 actors=listify(entry.get("actors")),
@@ -973,23 +1022,157 @@ def fanout_evidence(
                 summary=str(entry.get("summary") or title),
                 observed_facts=listify(entry.get("observed_facts")),
                 verbatim_excerpt=str(entry.get("verbatim_excerpt") or "").strip() or None,
-                # Claims haven't been created yet; store raw writer-supplied link
-                # strings and let rebuild-index resolve them later.
-                linked_claims=listify(entry.get("linked_claims")),
-                linked_episodes=merge_links(entry.get("linked_episodes"), [draft_rel]),
+                linked_claims=claim_ids,
+                linked_episodes=episode_ids,
                 confidence_basis=basis_or_default(entry, "Auto-extracted from conversation"),
                 disclosure=disclosure_or_default(entry, writer),
             )
-            evidence_doc = load_markdown(created.path)
-            evidence_id = str(evidence_doc.frontmatter.get("id") or "")
-            if evidence_id:
-                register_evidence_reference(evidence_id_map, entry, evidence_id)
-            index_created_record(vault, created, index_conn)
-        except FileExistsError:
-            pass
+        except FileExistsError as exc:
+            # Same-path collision on another draft isn't a retry. Never
+            # attach that record to this capture's claims.
+            if not draft_rel or not exc.args or not isinstance(exc.args[0], Path):
+                continue
+            created = CreatedRecord(path=exc.args[0], created=False)
         except Exception as exc:
             log_error(vault, "fanout.evidence", exc)
+            continue
+        try:
+            evidence_doc = load_markdown(created.path)
+            fm = evidence_doc.frontmatter
+            if not created.created and (
+                fm.get("type") != "evidence"
+                or fm.get("source_draft") != draft_rel
+                or fm.get("source_draft_entry") != entry_index
+            ):
+                continue
+            evidence_id = str(fm.get("id") or "")
+            if evidence_id:
+                register_evidence_reference(evidence_id_map, entry, evidence_id)
+                if pending is not None:
+                    # On a same-draft retry also include newly resolvable
+                    # references; the original record may predate the target.
+                    retry_claims = [*claim_ids, *pending_claims] if not created.created else pending_claims
+                    retry_episodes = [*episode_ids, *pending_episodes] if not created.created else pending_episodes
+                    if retry_claims or retry_episodes:
+                        pending.append(_PendingEvidenceLinks(
+                            created.path, evidence_id, entry_index, tuple(retry_claims), tuple(retry_episodes),
+                        ))
+            index_created_record(vault, created, index_conn)
+        except Exception as exc:
+            log_error(vault, "fanout.evidence.index", exc)
     return evidence_id_map
+
+
+def _ambiguous_claim_reference_keys(writer: dict[str, Any]) -> set[str]:
+    keys: dict[str, set[str]] = {}
+    for entry in writer.get("claims_to_create") or []:
+        if not isinstance(entry, dict):
+            continue
+        text = normalize_reference(entry.get("claim_text") or entry.get("summary") or "")
+        if text:
+            for key in claim_reference_keys(entry):
+                keys.setdefault(key, set()).add(text)
+    return {key for key, texts in keys.items() if len(texts) > 1}
+
+
+def fanout_evidence_and_claims(
+    vault: Path,
+    writer: dict[str, Any],
+    transcript_path: Path,
+    draft_rel: str,
+    *,
+    db_path: Path | None = None,
+    index_conn: sqlite3.Connection | None = None,
+) -> dict[str, str]:
+    """Create each side once, then reconcile forward references in this draft."""
+    pending: list[_PendingEvidenceLinks] = []
+    evidence_ids = fanout_evidence(vault, writer, transcript_path, draft_rel, index_conn, pending=pending)
+    claim_ids = fanout_claims(vault, writer, draft_rel, db_path, evidence_ids, index_conn)
+    if pending:
+        _reconcile_evidence_links(vault, writer, draft_rel, pending, claim_ids, index_conn)
+    return claim_ids
+
+
+def _reconcile_evidence_links(
+    vault: Path,
+    writer: dict[str, Any],
+    draft_rel: str,
+    pending: list[_PendingEvidenceLinks],
+    claim_ids: dict[str, str],
+    index_conn: sqlite3.Connection | None,
+) -> None:
+    refs = build_reference_index(vault)
+    ambiguous_keys = _ambiguous_claim_reference_keys(writer)
+    unresolved = []
+    for item in pending:
+        claim_targets: list[str] = []
+        outstanding = 0
+        for raw in item.claims:
+            text = " ".join(raw.split())
+            filename = raw.rsplit("/", 1)[-1]
+            ambiguous = (
+                bool({raw, normalize_reference(raw), slugify(raw)} & ambiguous_keys)
+                or len(refs.by_claim_text.get(text, ())) > 1
+                or (filename.endswith(".md") and len(refs.by_basename.get(filename, ())) > 1)
+            )
+            targets, _ = _graph_references_by_type([raw], vault, refs, "claim")
+            if not targets and ambiguous:
+                targets = []
+            elif not targets:
+                targets = [
+                    target for target in resolve_claim_links([raw], claim_ids)
+                    if target.startswith("claim.") and target in refs.ids
+                ]
+            if targets:
+                claim_targets.extend(targets)
+            else:
+                outstanding += 1
+        episode_targets, unresolved_episodes = _graph_references_by_type(item.episodes, vault, refs, "episode")
+        if outstanding or unresolved_episodes:
+            unresolved.append({
+                "evidence_id": item.evidence_id,
+                "writer_entry": item.entry_index,
+                "claims": outstanding,
+                "episodes": len(unresolved_episodes),
+            })
+        if not (claim_targets or episode_targets):
+            continue
+        try:
+            doc = load_markdown(item.path)
+            fm = dict(doc.frontmatter)
+            if (
+                fm.get("id") != item.evidence_id
+                or fm.get("source_draft") != draft_rel
+                or fm.get("source_draft_entry") != item.entry_index
+            ):
+                continue
+            resolved_claims = merge_links(fm.get("linked_claims"), claim_targets)
+            resolved_episodes = merge_links(fm.get("linked_episodes"), episode_targets)
+            links = merge_links(fm.get("links"), resolved_claims, resolved_episodes)
+            if (resolved_claims, resolved_episodes, links) != (
+                fm.get("linked_claims"), fm.get("linked_episodes"), fm.get("links"),
+            ):
+                fm.update(linked_claims=resolved_claims, linked_episodes=resolved_episodes, links=links)
+                write_markdown(item.path, fm, doc.body)
+            # Re-index also on a no-op retry, to recover a prior index failure.
+            index_created_record(vault, CreatedRecord(path=item.path, created=True), index_conn)
+        except Exception as exc:
+            get_logger(vault).warning("fanout.evidence reconciliation failed (%s)", type(exc).__name__)
+            unresolved.append({"evidence_id": item.evidence_id, "writer_entry": item.entry_index, "write_failed": True})
+    # Keep raw proposals only in the draft's existing Writer JSON; the
+    # review marker identifies the evidence and corresponding entry in it.
+    draft_path = vault / draft_rel
+    if draft_rel and draft_path.is_file():
+        doc = load_markdown(draft_path)
+        fm = dict(doc.frontmatter)
+        if not fm or fm.get("type") != "draft":
+            return
+        if unresolved != (fm.get("pending_evidence_graph_references") or []):
+            if unresolved:
+                fm["pending_evidence_graph_references"] = unresolved
+            else:
+                fm.pop("pending_evidence_graph_references", None)
+            write_markdown(draft_path, fm, doc.body)
 
 
 # ── Shared fanout: claims ─────────────────────────────────────────────────────
@@ -1038,6 +1221,7 @@ def fanout_claims(
             created = new_claim(
                 vault=vault,
                 claim_text=claim_text,
+                record_date=_capture_record_date(draft_rel),
                 claim_class=str(entry.get("claim_class") or "interpretation").strip(),
                 owner=str(entry.get("owner") or "user").strip(),
                 status=str(entry.get("status") or "active").strip(),
@@ -1063,8 +1247,17 @@ def fanout_claims(
                 register_claim_reference(claim_id_map, entry, claim_id)
                 _link_claim_to_draft(vault=vault, claim_id=claim_id, draft_rel=draft_rel)
                 index_created_record(vault, created, index_conn)
-        except FileExistsError:
-            pass
+        except FileExistsError as exc:
+            # Register exact same-day claims on retry, but never overwrite a
+            # slug collision or assume it represented this claim text.
+            if exc.args and isinstance(exc.args[0], Path):
+                try:
+                    fm = load_markdown(exc.args[0]).frontmatter
+                    existing_id = str(fm.get("id") or "")
+                    if fm.get("type") == "claim" and fm.get("claim_text") == claim_text and existing_id:
+                        register_claim_reference(claim_id_map, entry, existing_id)
+                except Exception as read_error:
+                    log_error(vault, "fanout.claim.retry", read_error)
         except Exception as exc:
             log_error(vault, "fanout.claim", exc)
     return claim_id_map
