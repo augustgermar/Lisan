@@ -27,6 +27,7 @@ from datetime import datetime
 from pathlib import Path
 
 KERNEL_FILENAME = "identity-core.md"
+KERNEL_CLAIMS_FILENAME = "identity-claims.json"
 
 _ceremony_active: ContextVar[bool] = ContextVar("kernel_ceremony", default=False)
 
@@ -45,12 +46,16 @@ def kernel_path(vault: Path) -> Path:
     return vault / "primer" / KERNEL_FILENAME
 
 
+def kernel_claim_history_path(vault: Path) -> Path:
+    return kernel_path(vault).with_name(KERNEL_CLAIMS_FILENAME)
+
+
 def is_kernel_path(path: Path | str) -> bool:
     try:
         p = Path(path)
     except (TypeError, ValueError):
         return False
-    return p.name == KERNEL_FILENAME and p.parent.name == "primer"
+    return p.name in {KERNEL_FILENAME, KERNEL_CLAIMS_FILENAME} and p.parent.name == "primer"
 
 
 @contextmanager

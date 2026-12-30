@@ -83,8 +83,11 @@ def test_editor_cannot_reach_the_kernel(tmp_path):
 
 
 def test_non_kernel_writes_are_untouched(tmp_path):
-    target = tmp_path / "entities" / "identity-core.md"  # wrong dir: not the kernel
-    write_markdown(target, {"type": "entity"}, "body")
+    from lisan.tools.record_factory import new_entity
+
+    # Write a valid structured record with the same basename in another directory.
+    target = new_entity(tmp_path, "Identity Core").path
+    assert target.name == "identity-core.md" and target.parent != kernel_path(tmp_path).parent
     assert target.exists()
     other = tmp_path / "primer" / "capabilities.md"
     other.parent.mkdir(parents=True, exist_ok=True)
