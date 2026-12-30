@@ -446,20 +446,31 @@ def reap_overdue_delegations(
         limit = int(payload.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS) + OVERDUE_GRACE_SECONDS
         if now - started < limit:
             continue
-        pid = job.get("child_pid")
-        killed = False
-        if pid and _looks_like_our_child(int(pid)):
-            killed = _kill_child_group(int(pid))
         error = (
-            "the worker running this died mid-run (no result by its timeout + grace)"
-            + ("; its orphaned process was killed" if killed else "")
-            + ". It may have partly run, so it was not retried."
+            "the worker running this died mid-run (no result by its timeout + grace). "
+            "It may have partly run, so it was not retried."
         )
         updated = mark_job_failed(
             str(job["id"]), error, retry=False, db_path=db_path, attempt_id=job.get("attempt_id"),
         )
         if updated is None:
             continue
+        # The stale read grants no right to signal a process. Only the reaper
+        # that wins the attempt transition may stop its associated child.
+        pid = job.get("child_pid")
+        if pid and _looks_like_our_child(int(pid)) and _kill_child_group(int(pid)):
+            error += " Its orphaned process was killed."
+            from .db import connect
+
+            conn = connect(db_path)
+            try:
+                conn.execute(
+                    "UPDATE jobs SET error = ? WHERE id = ? AND status = 'failed' AND attempt_id IS ?",
+                    (error, job["id"], job.get("attempt_id")),
+                )
+                conn.commit()
+            finally:
+                conn.close()
         escalate_terminal_failure(updated, error, vault=vault, db_path=db_path)
         reaped.append(str(payload.get("delegation_id") or job["id"]))
     return reaped

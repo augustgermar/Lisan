@@ -336,6 +336,8 @@ class PromptAgent:
                 from ..tools.log import log_error
                 log_error(self.vault, f"{self.name}.llm", exc)
                 if provider_error_mode == "raise":
+                    exc.round_number = iteration + 1
+                    exc.tool_dispatched = tool_dispatched
                     raise
                 fallback = self.fallback_output(user_input, significance=significance, **kwargs)
                 return AgentResult(text=fallback, response=None, data=self.parse_output(fallback), tool_calls=tool_log)
