@@ -455,6 +455,12 @@ def _process_chat_turn(
         result["error"] = error_message
         result["provider_failure"] = True
         result["provider_error_type"] = exc.__class__.__name__
+        if getattr(exc, "reason_code", None) == "prompt_budget_exceeded":
+            result["reason_code"] = exc.reason_code
+        if isinstance(getattr(exc, "tool_dispatched", None), bool):
+            result["tool_dispatched"] = exc.tool_dispatched
+        if isinstance(getattr(exc, "round_number", None), int):
+            result["round_number"] = exc.round_number
         return result
     except Exception as exc:
         log_error(vault, "chat.process_chat_turn", exc)

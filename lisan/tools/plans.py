@@ -40,6 +40,7 @@ from typing import Any
 from ..config import load_config
 from ..paths import vault_root
 from ..utils import utc_now_iso
+from .task_outcomes import ChatFailureReason, classify_chat_result
 
 STEP_KINDS = {"codex", "prompt", "note", "fanout"}
 _JOIN_POLICIES = {"all", "best_effort"}
@@ -216,8 +217,21 @@ def run_plan_step(
         for later in steps[index + 1:]:
             later["status"] = "skipped"
         _persist_payload(job, payload, db_path=db_path)  # the row must say what the report says
-        _finish_plan(payload, vault=vault, status="failed", send_fn=send_fn, config=config, capture=capture, db_path=db_path)
-        return {"plan_id": payload["plan_id"], "status": "failed", "failed_step": index + 1, "result": outcome_text[:_RESULT_PREVIEW]}
+        # Reporting failure must not convert a known failed generation into
+        # an infrastructure retry of the same possibly side-effectful step.
+        try:
+            notification = _finish_plan(
+                payload, vault=vault, status="failed", send_fn=send_fn, config=config,
+                capture=capture, db_path=db_path,
+            )
+        except Exception:
+            notification = "uncertain"
+        return {
+            "plan_id": payload["plan_id"], "status": "failed", "failed_step": index + 1,
+            "result": outcome_text[:_RESULT_PREVIEW],
+            "reason_code": getattr(outcome_text, "code", "plan_step_failed"),
+            "failure_notice_status": notification,
+        }
 
     if payload["current_step"] >= len(steps):
         _finish_plan(payload, vault=vault, status="completed", send_fn=send_fn, config=config, capture=capture, db_path=db_path)
@@ -306,7 +320,7 @@ def _retry_safe(outcome_text: str) -> bool:
     """A timed-out step may have done part of its work; running it again could
     do that part twice. Ambiguous failures are never retried automatically —
     the owner sees the failure and decides (see resume_plan)."""
-    return "timed out" not in outcome_text.lower()
+    return not isinstance(outcome_text, ChatFailureReason) and "timed out" not in outcome_text.lower()
 
 
 def handle_terminal_failure(job: dict[str, Any], *, vault: Path | None = None, db_path: Path | None = None) -> None:
@@ -391,18 +405,21 @@ def _execute_step(
     if kind == "prompt":
         from .chat import _process_chat_turn
 
-        turn = _process_chat_turn(
-            vault=vault,
-            conversation_id=f"plan-{payload['plan_id']}",
-            text=f"{description}\n\n{context}",
-            provider=provider,
-            model=model,
-            db_path=db_path,
-        )
-        response = str(turn.get("response") or "").strip()
-        if response:
-            return response, True
-        return str(turn.get("error") or "the pipeline produced no response"), False
+        try:
+            turn = _process_chat_turn(
+                vault=vault,
+                conversation_id=f"plan-{payload['plan_id']}",
+                text=f"{description}\n\n{context}",
+                provider=provider,
+                model=model,
+                db_path=db_path,
+            )
+        except Exception:
+            turn = {"error": True}
+        failure = classify_chat_result(turn)
+        if failure is not None:
+            return failure, False
+        return turn["response"].strip(), True
 
     return f"unknown step kind {kind!r}", False
 
@@ -427,25 +444,28 @@ def _finish_plan(
     config: dict[str, Any] | None,
     capture: Callable[..., Any] | None = None,
     db_path: Path | None = None,
-) -> None:
+) -> str:
     report_path = _write_plan_report(payload, vault=vault, status=status)
     summary = _summary_message(payload, status=status)
     chat_id = payload.get("chat_id")
     chat_id = int(chat_id) if chat_id is not None else None
+    notification = "uncertain"
     try:
         if send_fn is not None:
-            send_fn(summary, chat_id)
+            sent = send_fn(summary, chat_id)
         else:
             from .scheduler import _deliver_owner_message
 
-            _deliver_owner_message(summary, chat_id=chat_id, config=config)
+            sent = _deliver_owner_message(summary, chat_id=chat_id, config=config)
+        if sent is not False:
+            notification = "acknowledged"
     except Exception:
-        # Delivery is best-effort: the report file and the job result remain
-        # the durable record either way.
+        # The report file and job result survive an unconfirmed notification.
         pass
     payload["report_path"] = str(report_path)
     _report_to_memory(payload, vault=vault, status=status, capture=capture, db_path=db_path)
     _record_learning(payload, status, vault=vault, db_path=db_path, config=config)
+    return notification
 
 
 def _record_learning(

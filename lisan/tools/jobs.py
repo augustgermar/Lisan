@@ -24,6 +24,8 @@ from .job_policy import (
     unique_group_for_job,
 )
 
+from .task_outcomes import OccurrenceFailure
+
 JOB_STATUSES = {
     "queued",
     "running",
@@ -860,6 +862,9 @@ def mark_job_failed(
     error: str,
     retry: bool = True,
     db_path: Path | None = None,
+    *,
+    result: dict[str, Any] | None = None,
+    only_running: bool = False,
 ) -> dict[str, Any] | None:
     conn = _connect(db_path)
     try:
@@ -878,7 +883,7 @@ def mark_job_failed(
             status = "failed"
             scheduled_for = None
             finished_at = now_iso
-        conn.execute(
+        cursor = conn.execute(
             """
             UPDATE jobs
             SET status = ?,
@@ -886,13 +891,15 @@ def mark_job_failed(
                 error = ?,
                 scheduled_for = ?,
                 started_at = NULL,
-                worker_id = NULL
-            WHERE id = ?
+                worker_id = NULL,
+                result_json = COALESCE(?, result_json)
+            WHERE id = ? AND (? = 0 OR status = 'running')
             """,
-            (status, finished_at, str(error), scheduled_for, job_id),
+            (status, finished_at, str(error), scheduled_for, _json_dumps(result) if result is not None else None,
+             job_id, int(only_running)),
         )
         conn.commit()
-        return get_job(job_id, db_path=db_path)
+        return get_job(job_id, db_path=db_path) if cursor.rowcount else None
     finally:
         conn.close()
 
@@ -1656,7 +1663,7 @@ def _job_plan_run(job: dict[str, Any], payload: dict[str, Any], job_type: str, v
     from .plans import run_plan_step
     from .scheduler import current_send_fn
 
-    return run_plan_step(
+    outcome = run_plan_step(
         job,
         vault=vault,
         db_path=db_path,
@@ -1664,6 +1671,13 @@ def _job_plan_run(job: dict[str, Any], payload: dict[str, Any], job_type: str, v
         model=model,
         send_fn=current_send_fn(),
     )
+    if outcome.get("status") == "failed":
+        # The plan already attempted its single failure report.
+        raise OccurrenceFailure(
+            outcome.get("reason_code", "plan_step_failed"),
+            str(outcome.get("result") or "plan step failed"), result=outcome,
+        )
+    return outcome
 
 
 def _job_agent_delegate(job: dict[str, Any], payload: dict[str, Any], job_type: str, vault: Path, db_path: Path | None, provider: str | None, model: str | None, batch_id: str | None) -> Any:
@@ -1923,6 +1937,24 @@ def run_jobs_worker(
                 processed.append(updated or job)
                 _requeue_recurring(job, db_path=db_path)
                 _record_self_episode(vault, updated or job, db_path=db_path)
+        except OccurrenceFailure as exc:
+            updated = mark_job_failed(
+                job["id"], str(exc), retry=False, db_path=db_path, result=exc.result, only_running=True,
+            )
+            if updated is None:
+                # Cancellation won the terminal update. No episode, duplicate
+                # notification or next occurrence belongs to this attempt.
+                processed.append(get_job(job["id"], db_path=db_path) or job)
+            else:
+                if exc.notify:
+                    from .escalation import escalate_terminal_failure
+
+                    notice = escalate_terminal_failure(job, str(exc), vault=vault, db_path=db_path, notify_only=True)
+                    updated = _record_occurrence_notice(job["id"], exc.result, notice, db_path=db_path) or updated
+                processed.append(updated)
+                failures.append(updated)
+                _record_self_episode(vault, updated, db_path=db_path)
+                _requeue_recurring(job, db_path=db_path)
         except JobDeferred as deferred:
             # Not a failure: no attempt spent, no owner alarm, no episode.
             # The job comes back when the condition it named has had time
@@ -1995,6 +2027,22 @@ def run_jobs_worker(
         "failures": failures,
         "deferrals": deferrals,
     }
+
+
+def _record_occurrence_notice(
+    job_id: str, result: dict[str, Any], notice: dict[str, Any], *, db_path: Path | None,
+) -> dict[str, Any] | None:
+    data = {**result, "failure_notice_status": "acknowledged" if notice.get("notified") else "unconfirmed"}
+    conn = _connect(db_path)
+    try:
+        cursor = conn.execute(
+            "UPDATE jobs SET result_json = ? WHERE id = ? AND status = 'failed' AND result_json = ?",
+            (_json_dumps(data), job_id, _json_dumps(result)),
+        )
+        conn.commit()
+        return get_job(job_id, db_path=db_path) if cursor.rowcount else None
+    finally:
+        conn.close()
 
 
 def _settle_delegation_groups(vault: Path | None, db_path: Path | None) -> None:
