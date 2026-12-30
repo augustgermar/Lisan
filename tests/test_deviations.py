@@ -132,6 +132,9 @@ class EmissionTests(_Env):
         self.assertEqual(fm["origin"], "self")
         self.assertEqual(fm["owner"], "agent")
         self.assertEqual(fm["status"], "active")
+        self.assertCountEqual(fm["links"], ["entity.larkspur-person", "entity.larkspur-place"])
+        self.assertEqual(result["rejected_writes"], 0)
+        self.assertEqual(scan_deviations(self.vault, db_path=self.db)["emitted"], 0)
         # flows through the existing scorer and question phrasing unchanged
         from lisan.tools.drive import loop_score, phrase_question
 
@@ -147,6 +150,31 @@ class EmissionTests(_Env):
         again = scan_deviations(self.vault, db_path=self.db)
         self.assertEqual(again["emitted"], 0)
         self.assertEqual(len(list((self.vault / "open_loops").glob("*.md"))), 1)
+
+    def test_missing_cross_kind_endpoint_is_counted_and_deferred(self):
+        from unittest.mock import patch
+
+        _entity(self.vault, "larkspur-place", "Larkspur", "place")
+        person = _entity(self.vault, "larkspur-person", "Larkspur", "person")
+        candidates = detect(self.vault)
+        person.unlink()
+        with patch("lisan.tools.deviations.detect", return_value=candidates):
+            result = scan_deviations(self.vault)
+        self.assertEqual(result["emitted"], 0)
+        self.assertEqual(result["unresolved_references"], 1)
+        self.assertEqual(result["deferred_candidates"], 1)
+        self.assertEqual(result["rejected_writes"], 0)
+
+    def test_dangling_deviation_links_to_valid_source(self):
+        path = _entity(self.vault, "source", "Synthetic source", "person")
+        doc = load_markdown(path)
+        path.write_text(dump_markdown(
+            dict(doc.frontmatter) | {"links": ["entities/people/no-source.md"]}, doc.body
+        ), encoding="utf-8")
+        result = scan_deviations(self.vault)
+        self.assertEqual(result["emitted"], 1)
+        loop = next((self.vault / "open_loops").glob("*.md"))
+        self.assertEqual(load_markdown(loop).frontmatter["links"], ["entity.source"])
 
     def test_daily_cap_bounds_the_appetite(self):
         # four distinct cross-kind deviations, cap of 2 → exactly 2 loops
@@ -195,6 +223,9 @@ class EmissionTests(_Env):
         jobs = [j for j in list_jobs(db_path=self.db) if j["job_type"] == "enrichment.seek"]
         self.assertEqual(len(jobs), 1)
         self.assertEqual(jobs[0]["payload"]["deficit_id"], "cross-kind-larkspur")
+        self.assertEqual(
+            jobs[0]["payload"]["entity_path"], str(self.vault / "entities/people/larkspur-person.md")
+        )
         repair_jobs = [j for j in list_jobs(db_path=self.db) if j["job_type"] == "self_repair.propose"]
         self.assertEqual(len(repair_jobs), 1)
         self.assertEqual(repair_jobs[0]["payload"]["loop_id"], "open_loop.deviation-cross-kind-larkspur")

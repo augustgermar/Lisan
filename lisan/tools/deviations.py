@@ -46,6 +46,7 @@ from ..utils import today_iso
 from .db import connect as _db_connect
 from .deixis import tokenize_principal
 from .log import get_logger, log_error
+from .record_refs import build_reference_index, canonicalize_references
 
 DEFAULTS: dict[str, Any] = {
     "enabled": True,
@@ -98,19 +99,21 @@ def scan_deviations(
 ) -> dict[str, Any]:
     """One full pass: detect, satiate, emit (capped). Returns a summary."""
     cfg = deviations_config(config)
+    emission_counts = {"rejected_writes": 0, "unresolved_references": 0, "deferred_candidates": 0}
     if not cfg.get("enabled", True):
-        return {"enabled": False, "detected": 0, "emitted": 0, "satiated": 0}
+        return {"enabled": False, "detected": 0, "emitted": 0, "satiated": 0, **emission_counts}
     now = now or date.today()
 
     current = detect(vault, db_path=db_path, config=cfg)
     satiated = _satiate(vault, {d["fingerprint"] for d in current}, db_path=db_path, config=config)
-    emitted = _emit(vault, current, cfg, now, db_path=db_path, policy_config=config)
+    emitted = _emit(vault, current, cfg, now, db_path=db_path, policy_config=config, counts=emission_counts)
     return {
         "enabled": True,
         "detected": len(current),
         "emitted": len(emitted),
         "satiated": satiated,
         "emitted_ids": emitted,
+        **emission_counts,
     }
 
 
@@ -520,6 +523,7 @@ def _emit(
     *,
     db_path: Path | None,
     policy_config: dict[str, Any] | None = None,
+    counts: dict[str, int] | None = None,
 ) -> list[str]:
     logger = get_logger(vault)
     # Which fingerprints may not be filed again:
@@ -547,6 +551,7 @@ def _emit(
     cap = int(cfg["daily_cap"])
     emitted: list[str] = []
     found: list[tuple[str, str]] = []
+    refs = None
 
     root = vault / "open_loops"
     root.mkdir(parents=True, exist_ok=True)
@@ -561,6 +566,23 @@ def _emit(
             loop_id = f"{loop_id}-{today}"
         path = root / f"{today}-deviation-{dev['fingerprint']}.md"
         if path.exists():
+            continue
+        raw_links = list(dev.get("links") or [])
+        if raw_links and refs is None:
+            refs = build_reference_index(vault)
+        link_ids, unresolved = canonicalize_references(raw_links, vault, refs)
+        if unresolved and counts is not None:
+            counts["unresolved_references"] += len(unresolved)
+        # Cross-kind findings compare concrete filesystem endpoints collected
+        # this pass. Never substitute a fuzzy match for a disappeared file.
+        if dev["klass"] == "cross_kind" and (
+            len(link_ids) < 2
+            or unresolved
+            or refs is None
+            or any(refs.id_for_path(link) is None or not (vault / link).is_file() for link in raw_links)
+        ):
+            if counts is not None:
+                counts["deferred_candidates"] += 1
             continue
         summary = tokenize_principal(str(dev["summary"]), vault)
         fm = {
@@ -579,7 +601,7 @@ def _emit(
             "privacy": "personal",
             "disclosure": "private",
             "summary": summary,
-            "links": list(dev.get("links") or []),
+            "links": link_ids,
             "confidence": "high",
             "confidence_basis": "Deterministic deviation scan",
             "last_confirmed": today,
@@ -596,12 +618,18 @@ def _emit(
         body = f"# Deviation: {dev['fingerprint']}\n\n{summary}\n"
         try:
             write_markdown(path, fm, body)
+        except Exception as exc:
+            if counts is not None:
+                counts["rejected_writes"] += 1
+            # A validation error can contain original reference text.
+            logger.warning("deviation.emit write rejected (%s)", type(exc).__name__)
+            continue
+        try:
             _index_quietly(path, vault, db_path)
             _queue_enrichment(vault, db_path, fm, dev, policy_config or {})
             _queue_self_repair(vault, db_path, path, fm, dev, policy_config or {})
         except Exception as exc:
-            log_error(vault, f"deviation.emit failed for {dev['fingerprint']}", exc)
-            continue
+            log_error(vault, f"deviation.emit follow-up failed for {dev['fingerprint']}", exc)
         logger.info(f"deviation.emitted class={dev['klass']} fingerprint={dev['fingerprint']}")
         emitted.append(loop_id)
         found.append((str(dev["klass"]), summary))
