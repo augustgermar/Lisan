@@ -38,6 +38,7 @@ class PolledTask:
     priority_rank: int = 10**6
     blocked_contexts: list[str] = field(default_factory=list)
     payload: dict[str, Any] = field(default_factory=dict)
+    confirmation_id: str = ""
 
     def as_gate_task(self) -> dict[str, Any]:
         return {
@@ -116,6 +117,7 @@ def poll(
             PolledTask(
                 task_id=str(row["task_id"]),
                 source="confirmation",
+                confirmation_id=str(row["id"]),
                 scope=normalize_scope(row["scope"]),
                 task_kinds=[str(row["task_kind"])] if row["task_kind"] else [],
                 path=str(row["path"] or ""),
