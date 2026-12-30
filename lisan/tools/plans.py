@@ -415,6 +415,7 @@ def _execute_step(
                 provider=provider,
                 model=model,
                 db_path=db_path,
+                unattended=True,
             )
         except Exception:
             turn = {"error": True}

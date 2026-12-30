@@ -167,3 +167,28 @@ def test_plan_failure_after_tool_execution_is_not_replayed(isolated, monkeypatch
     assert row["status"] == "failed"
     assert len(calls) == len(notices) == 1
     assert "Plan failed" in notices[0]
+
+
+
+def test_empty_live_chat_path_does_not_retry_or_write_a_fake_answer(isolated, monkeypatch):
+    from lisan.agents.conversation import ConversationAgent
+    from lisan.tools.narrative_state import conversation_history
+
+    vault, db, notices = isolated
+    calls = []
+
+    def generate(self, *args, **kwargs):
+        assert kwargs["unattended"] is True
+        calls.append("one attempt with an invented effect")
+        self.last_tool_calls = [{"tool": "invented"}]
+        return {"response": " "}
+
+    monkeypatch.setattr(ConversationAgent, "run_json", generate)
+    key = jobs.enqueue_job("task.prompt", {"prompt": "Explain why sleepy cats like warm windows."}, db_path=db)
+    jobs.run_jobs_worker(vault=vault, db_path=db)
+    row = jobs.get_job(key, db_path=db)
+    assert row["status"] == "failed"
+    assert row["result"]["reason_code"] == "empty_response"
+    assert row["result"]["effects_status"] == "unknown"
+    assert len(calls) == len(notices) == 1
+    assert [turn["speaker"] for turn in conversation_history(vault, f"scheduled-{key}")] == ["USER"]

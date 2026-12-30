@@ -441,6 +441,7 @@ def run_task_job(
                 provider=provider,
                 model=model,
                 db_path=db_path,
+                unattended=True,
             )
         except Exception:
             result = {"error": True}

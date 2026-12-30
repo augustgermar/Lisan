@@ -49,6 +49,7 @@ def run_conversation_turn(
     capture_text: str | None = None,
     owner_turn_id: str | None = None,
     enable_drive_callback: bool = False,
+    unattended: bool = False,
 ) -> dict[str, Any]:
     """One conversational turn: transcript in, one agent call, transcript out,
     capture observed in the background.
@@ -165,12 +166,23 @@ def run_conversation_turn(
                 db_path=db_path,
                 conversation_id=conversation_id,
                 approval_fn=approval_fn,
+                unattended=unattended,
             )
 
         out = _call_agent()
+        if unattended and (out.get("error") or not str(out.get("response") or "").strip()):
+            # An interactive retry or fallback is not a completed job. The
+            # first attempt may already have called tools. Leave the user-side
+            # prompt in the transcript, but append no invented answer.
+            return {
+                "response": "",
+                "error": out.get("error"),
+                "tool_calls": list(getattr(agent, "last_tool_calls", []) or []),
+            }
         if interpretation_directive is not None:
             out = _enforce_interpretation_protocol(
                 out, _call_agent, text=text, vault=vault, db_path=db_path,
+                allow_regeneration=not unattended,
             )
         response = str(out.get("response") or "").strip()
         tool_calls = list(getattr(agent, "last_tool_calls", []) or [])
@@ -459,6 +471,7 @@ def _enforce_interpretation_protocol(
     text: str,
     vault: Path,
     db_path: Path | None,
+    allow_regeneration: bool = True,
 ) -> dict[str, Any]:
     """Deterministic IIP enforcement (never an LLM judging an LLM): validate
     the structured hypothesis space, regenerate with the validator's
@@ -481,7 +494,7 @@ def _enforce_interpretation_protocol(
         if not cfg.get("validator_enabled", True):
             event["validated"] = "disabled"
             return out
-        max_regens = int(cfg.get("max_regenerations", 1))
+        max_regens = int(cfg.get("max_regenerations", 1)) if allow_regeneration else 0
         complaints = validate_interpretation(out, db_path=db_path)
         event["first_pass_complaints"] = list(complaints)
         regens = 0

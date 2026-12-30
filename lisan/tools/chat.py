@@ -386,6 +386,7 @@ def _process_chat_turn(
     approval_fn=None,
     authenticated_owner_turn: bool = False,
     enable_drive_callback: bool = False,
+    unattended: bool = False,
 ) -> dict[str, Any]:
 
     advice_history = advice_history if advice_history is not None else []
@@ -461,11 +462,14 @@ def _process_chat_turn(
                 capture_text=text,
                 owner_turn_id=turn_id if authenticated_owner_turn else None,
                 enable_drive_callback=enable_drive_callback,
+                unattended=unattended,
             ),
             agent_name=assistant_display_name(vault),
         )
         result["route"] = "conversation"
         result["response"] = turn_result.get("response") or ""
+        if turn_result.get("error"):
+            result["error"] = turn_result["error"]
         result["queued_jobs"] = turn_result.get("queued_jobs") or []
         result["tool_calls"] = turn_result.get("tool_calls") or []
         if "_drive_callback" in turn_result:
