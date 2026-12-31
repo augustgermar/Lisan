@@ -26,7 +26,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-PROMPTS = REPO / "prompts"
+PROMPTS = REPO / "lisan" / "prompt_templates"
 
 # Every prompt that carries the "never claim you performed an action" rule has
 # to carry the attempt clause too, or the gap reopens in whichever one was

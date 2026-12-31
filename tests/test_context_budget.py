@@ -19,12 +19,17 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from lisan.config import DEFAULT_CONFIG
 from lisan.tools.context_budget import (
     DEFAULT_PROVIDER_INPUT_CHARS,
     PromptBudgetError,
     Record,
+    RetrievalBlock,
+    RetrievalPacket,
     Section,
+    bound_final_context,
     budget_from_config,
     fit_provider_prompt,
     plan_chunks,
@@ -394,3 +399,276 @@ class AmplificationTests(unittest.TestCase):
         self.assertIn("KEEPSUMMARY", bundle)
         self.assertIn("KEEPFINDING", bundle)
         self.assertNotIn("DROPTHIS", bundle)
+
+
+def test_exact_omission_marker_length():
+    for limit in range(201):
+        text, accounting = bound_final_context("x" * 500, budget_chars=limit)
+        assert len(text) <= limit, (limit, len(text))
+        assert accounting["included_chars"] == len(text)
+
+
+def _real_packet(budget):
+    from lisan.tools.content_trust import fence_lines
+
+    def block(label, body, rank, trust):
+        text = "\n".join(fence_lines([label, body], trust))
+        return RetrievalBlock("## Records", text, rank)
+    return RetrievalPacket(
+        "# Context",
+        (
+            block("first protected", "a" * 40, 0, "untrusted"),
+            block("oversized optional", "q" * 1_000, 2, "trusted"),
+            block("second protected", "b" * 40, 1, "unknown"),
+        ),
+        "## Active Contradictions\n- This conflict is unresolved.",
+        budget,
+    )
+
+
+@pytest.mark.parametrize("limit_target", ["final_retrieval", "provider"])
+def test_provider_keeps_both_ranked_fences_and_contradiction(tmp_path, monkeypatch, limit_target):
+    from lisan.agents.base import PromptAgent
+    from lisan.providers.base import LLMResponse
+    from lisan.tools.content_trust import UNKNOWN_CLOSE, UNKNOWN_OPEN, UNTRUSTED_CLOSE, UNTRUSTED_OPEN
+
+    packet = _real_packet(530 if limit_target == "final_retrieval" else None)
+    limit = 4_000 if limit_target == "final_retrieval" else 950
+    agent = PromptAgent(vault=tmp_path, config={"context": {"provider_input_chars": limit + 1, "reserve_chars": 1}})
+    monkeypatch.setattr(agent, "prompt", lambda: "fixed instructions")
+    prompts = []
+
+    def complete(prompt, **kwargs):
+        prompts.append(prompt)
+        return LLMResponse("done", "fake", "fake")
+
+    monkeypatch.setattr(agent.llm, "complete", complete)
+    assert agent.complete_with_tools("current owner text", retrieved_context=packet).text == "done"
+    assert len(prompts) == 1
+    prompt = prompts[0]
+    assert len(prompt) <= limit
+    assert "first protected" in prompt and "second protected" in prompt
+    assert prompt.count(UNKNOWN_OPEN) == prompt.count(UNKNOWN_CLOSE) == 1
+    assert prompt.count(UNTRUSTED_OPEN) == prompt.count(UNTRUSTED_CLOSE) == 1
+    assert "This conflict is unresolved." in prompt
+    assert "oversized optional" not in prompt
+    assert prompt.endswith("INPUT:\ncurrent owner text")
+
+
+def test_mandatory_retrieval_omission_fails_before_provider(tmp_path, monkeypatch):
+    from lisan.agents.base import BudgetProviderError, PromptAgent
+    from lisan.tools.tracing import turn_trace_scope
+
+    agent = PromptAgent(vault=tmp_path, config={"context": {"provider_input_chars": 5_000, "reserve_chars": 10}})
+    monkeypatch.setattr(agent, "prompt", lambda: "fixed instructions")
+    monkeypatch.setattr(agent.llm, "complete", lambda *a, **k: pytest.fail("called provider"))
+    secret = "SYNTHETIC DO NOT STORE 1806"
+    packet = RetrievalPacket("# Context", (), "## Active Contradictions\n" + secret * 10, 100)
+
+    with turn_trace_scope("test", "", "test", False) as trace:
+        with pytest.raises(BudgetProviderError) as caught:
+            agent.complete_with_tools(secret, retrieved_context=packet)
+    assert caught.value.reason_code == "prompt_budget_exceeded"
+    assert caught.value.round_number == 1 and caught.value.tool_dispatched is False
+    assert len(trace.prompt_budget_events) == 1
+    event = trace.prompt_budget_events[0]
+    assert event["rejection_code"] == "mandatory_retrieval"
+    assert event["oversized_component"] == "retrieval"
+    assert sum(event["components_chars"].values()) == event["input_chars"]
+    assert secret not in repr(event)
+
+
+def test_later_tool_budget_failure_records_dispatch_without_leaking_result(tmp_path, monkeypatch):
+    from lisan.agents.base import BudgetProviderError, PromptAgent
+    from lisan.providers.base import LLMResponse
+    from lisan.tools.tracing import turn_trace_scope
+
+    agent = PromptAgent(vault=tmp_path, config={"context": {"provider_input_chars": 950, "reserve_chars": 50}})
+    monkeypatch.setattr(agent, "prompt", lambda: "fixed instructions")
+    sent, effects = [], []
+    secret = "SYNTHETIC TOOL OUTPUT 2902"
+
+    def complete(prompt, **kwargs):
+        sent.append(prompt)
+        return LLMResponse('{"tool": "sample", "args": {}}', "fake", "fake")
+
+    def sample():
+        effects.append("once")
+        return secret * 100
+
+    monkeypatch.setattr(agent.llm, "complete", complete)
+    with turn_trace_scope("test", "", "test", False) as trace:
+        with pytest.raises(BudgetProviderError) as caught:
+            agent.complete_with_tools("owner text", tool_handlers={"sample": sample})
+    assert effects == ["once"] and len(sent) == 1
+    assert caught.value.round_number == 2 and caught.value.tool_dispatched is True
+    first, second = trace.prompt_budget_events
+    assert first["correlation_id"] == second["correlation_id"]
+    assert second["rejection_code"] == "no_retrieval"
+    assert second["oversized_component"] == "tool_results"
+    assert secret not in repr(second)
+
+
+@pytest.mark.parametrize("padding_side", ["head", "tail"])
+def test_legacy_string_packer_refuses_to_slice_protected_blocks(padding_side):
+    from lisan.tools.content_trust import fence_lines
+
+    protected = "\n".join(fence_lines(["one"], "untrusted") + fence_lines(["two"], "untrusted"))
+    padding = "x" * 900
+    raw = f"{padding}\n{protected}" if padding_side == "head" else f"{protected}\n{padding}"
+    with pytest.raises(PromptBudgetError, match="protected retrieval"):
+        fit_provider_prompt(PackingTests._prompt_with_sentinels(raw), budget_chars=600)
+
+
+@pytest.mark.parametrize("retain_text", [False, True])
+def test_trace_retention_controls_both_diagnostic_stores(tmp_path, monkeypatch, retain_text):
+    from lisan.tools import tracing
+
+    monkeypatch.setattr(tracing, "load_config", lambda: {"tracing": {"retain_text": retain_text}})
+    secret = "SYNTHETIC DIAGNOSTIC PHRASE 3085"
+    vault, db = tmp_path / "vault", tmp_path / "trace.sqlite"
+    with tracing.turn_trace_scope("turn.test", secret, "test", False) as trace:
+        tracing.record_tool_use(secret, {"example": secret})
+        tracing.record_llm_call(
+            call_name="test", provider="stub", model="fake", prompt=secret,
+            output=None, elapsed_ms=2, success=False,
+            error=f"provider returned nested {{message: {secret}}}", error_type="ProviderError",
+        )
+        tracing.finalize_turn_trace(trace, db_path=db, vault=vault)
+
+    json_text = (vault / "logs/traces/turn.test.json").read_text()
+    row = tracing.load_turn_trace("turn.test", db)
+    assert row is not None and row["llm_calls"][0]["error_type"] == "ProviderError"
+    assert (secret in json_text) is retain_text
+    assert (secret in repr(row)) is retain_text
+    assert (secret.encode() in db.read_bytes()) is retain_text
+
+
+def test_conversation_assembler_carries_ranked_trust_and_record_dates(tmp_path, monkeypatch):
+    from lisan.tools import conversation, retrieval
+    from lisan.tools.content_trust import UNKNOWN_CLOSE, UNKNOWN_OPEN, UNTRUSTED_CLOSE, UNTRUSTED_OPEN
+    from lisan.tools.retrieval_layers import RetrievalItem, RetrievalResult
+
+    records = [
+        RetrievalItem("entity.first", "entity", "first.md", "first evidence", 10, "rank one",
+                      content_trust="untrusted"),
+        RetrievalItem("entity.second", "entity", "second.md", "second evidence", 9, "rank two"),
+        RetrievalItem("entity.last", "entity", "last.md", "x" * 500, 1, "rank three",
+                      content_trust="trusted"),
+    ]
+    for item in records:
+        (tmp_path / item.path).write_text(
+            '---\n{"id": "' + item.id + '", "type": "entity", "created": "2026-01-02"}\n---\n\nSynthetic record.',
+            encoding="utf-8",
+        )
+    result = RetrievalResult("test", 1.0, records, records, [], [], [], "")
+    monkeypatch.setattr(retrieval, "retrieve_context", lambda **kw: result)
+    monkeypatch.setattr(retrieval, "_load_relevant_contradictions", lambda *a: ["future date remains uncertain"])
+    packet = conversation._retrieval_context(vault=tmp_path, text="sample", conversation_id=None, db_path=None)
+    assert isinstance(packet, RetrievalPacket)
+    assert len(packet.records) == 3
+    two_records = RetrievalPacket(packet.prefix, packet.records[:2], packet.suffix)
+    budget = len(str(two_records)) + 50
+    bounded, info = packet.pack(budget)
+    assert info["omitted_record_count"] == 1
+    assert "entity.first" in bounded and "entity.second" in bounded
+    assert "entity.last" not in bounded
+    assert bounded.count(UNKNOWN_OPEN) == bounded.count(UNKNOWN_CLOSE) == 1
+    assert bounded.count(UNTRUSTED_OPEN) == bounded.count(UNTRUSTED_CLOSE) == 1
+    assert bounded.count("record_date: 2026-01-02") == 2
+    assert "future date remains uncertain" in bounded
+
+
+def test_memory_lookup_survives_full_conversation_window(tmp_path, monkeypatch):
+    import json
+
+    from lisan.agents.base import PromptAgent
+    from lisan.providers.base import LLMResponse
+    from lisan.tools import execution_tools
+
+    agent = PromptAgent(vault=tmp_path, config={"context": {"provider_input_chars": 90000, "reserve_chars": 12000}})
+    tools = execution_tools.TOOLS
+    monkeypatch.setattr(agent, "prompt", lambda: "fixed")
+    calls = []
+    sent = []
+
+    def complete(prompt, **kwargs):
+        sent.append(prompt)
+        text = 'done' if len(sent) > 1 else '{"tool":"search_memory","args":{"query":"synthetic"}}'
+        return LLMResponse(text, "fake", "fake")
+
+    def lookup(*args, **kwargs):
+        calls.append(1)
+        return RetrievalPacket("Search", tuple(
+            RetrievalBlock("## Evidence", f"complete-{i} " + "T"*900, i) for i in range(18)
+        ), "## Active Contradictions\nUnresolved")
+
+    monkeypatch.setattr(execution_tools, "assemble_context", lookup)
+    monkeypatch.setattr(agent.llm, "complete", complete)
+    packet = RetrievalPacket("frame", (RetrievalBlock("notes", "A"*18000, 1),), "Required conflict")
+    history = "H"*24000
+    before = agent.render_input("now", available_tools=json.dumps(tools, indent=2),
+                                retrieved_context=packet, conversation=history)
+    padding = 76662 - (len(before)-len(str(packet))) - len("\n\nEXTRA:\n")
+    assert padding > 0
+    result = agent.complete_with_tools(
+        "now", tools=tools, retrieved_context=packet, conversation=history, extra="P"*padding,
+        tool_handlers={"search_memory": lambda query: execution_tools.search_memory(query, vault=tmp_path)},
+    )
+    assert result.text == "done" and calls == [1]
+    assert len(sent) == 2 and all(len(p) <= 78000 for p in sent)
+    assert all(history in p and "Required conflict" in p for p in sent)
+    assert "complete-0" in sent[1] and "Unresolved" in sent[1] and "next_cursor" in sent[1]
+
+
+def test_memory_pages_detect_changed_records_and_preserve_contradictions(tmp_path, monkeypatch):
+    from lisan.tools import execution_tools
+
+    records = [RetrievalBlock("notes", f"block-{i} " + "R"*1800, i) for i in range(3)]
+    monkeypatch.setattr(execution_tools, "assemble_context", lambda *a, **kw: RetrievalPacket(
+        "frame", tuple(records), "## Active Contradictions\nPending"))
+    first = execution_tools.search_memory("test", vault=tmp_path)
+    cursor = first.split("next_cursor=")[1].split()[0]
+    second = execution_tools.search_memory("test", vault=tmp_path, cursor=cursor)
+    assert all(len(page) <= 4096 and "Pending" in page for page in (first, second))
+    assert "block-2" in second and "block-2" not in first
+    records.reverse()
+    assert "changed" in execution_tools.search_memory("test", vault=tmp_path, cursor=cursor)
+
+
+def test_history_pressure_and_unknown_effect(tmp_path, monkeypatch):
+    from lisan.agents.base import PromptAgent
+    from lisan.agents.conversation import ConversationAgent
+    from lisan.providers.base import LLMResponse
+
+    agent = PromptAgent(vault=tmp_path, config={"context": {"provider_input_chars": 79000, "reserve_chars": 1000}})
+    monkeypatch.setattr(agent, "prompt", lambda: "Do not replay an uncertain delivery")
+    seen = []
+    effects = []
+    retrieved = "R"*18000
+    framing = len(agent.render_input("query", conversation="", retrieved_context=retrieved)) - len(retrieved)
+
+    def complete(prompt, **kwargs):
+        seen.append(prompt)
+        text = '{"tool":"mock_page","args":{}}' if len(seen) == 1 else '{"answer":"done"}'
+        return LLMResponse(text, "fake", "fake")
+
+    monkeypatch.setattr(agent.llm, "complete", complete)
+    result = agent.complete_with_tools(
+        "query", conversation="H"*(76662-framing), retrieved_context=retrieved,
+        tool_handlers={"mock_page": lambda: effects.append(1) or "P"*2000}, max_iterations=30,
+    )
+    assert effects == [1] and len(seen) == 2
+    assert result.data == {"answer": "done"}
+    assert all(len(p) <= 78000 and "Do not replay" in p and "INPUT:\nquery" in p for p in seen)
+
+    def send(**kw):
+        effects.append(2)
+        raise TimeoutError("lost acknowledgment")
+
+    agent = ConversationAgent(vault=tmp_path, config={"conversation": {}})
+    wrapped = agent._once_per_turn({"send": send})
+    with pytest.raises(TimeoutError):
+        wrapped["send"](a=1, b=2)
+    assert "unknown" in wrapped["send"](b=2, a=1)
+    assert effects == [1, 2]

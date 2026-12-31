@@ -377,7 +377,7 @@ coding-agent CLI as the executor.
 Development follows the repo conventions: `python3 -m pytest tests/`
 (currently 2,090 passed, 10 skipped, green is the floor), deterministic logic
 in `lisan/tools/`, schema changes with their gates, prompts under version
-control in `prompts/`.
+control in `lisan/prompt_templates/`.
 
 ## Provenance
 

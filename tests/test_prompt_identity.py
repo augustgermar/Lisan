@@ -57,17 +57,17 @@ class PromptIdentityTests(unittest.TestCase):
         self.assertNotIn("You are the Lisan mode router.", prompt)
 
     def test_writer_decision_prompt_requires_specific_confidence_basis(self) -> None:
-        prompt = (self.repo / "prompts" / "writer_decision_v1.md").read_text(encoding="utf-8")
+        prompt = (self.repo / "lisan" / "prompt_templates" / "writer_decision_v1.md").read_text(encoding="utf-8")
         self.assertIn('Do **not** use the generic fallback "Auto-extracted from conversation."', prompt)
         self.assertIn("If the basis is genuinely unclear", prompt)
 
     def test_writer_state_prompt_uses_kind_schema(self) -> None:
-        prompt = (self.repo / "prompts" / "writer_state_v1.md").read_text(encoding="utf-8")
+        prompt = (self.repo / "lisan" / "prompt_templates" / "writer_state_v1.md").read_text(encoding="utf-8")
         self.assertIn("entities_to_create`: array of `{name, kind, summary, confidence_basis}`", prompt)
         self.assertIn("`kind` describes what the entity is, not the turn type:", prompt)
         self.assertIn("When the user introduces someone by name", prompt)
         self.assertIn("Write a meaningful summary from the local context", prompt)
 
     def test_writer_episode_core_prompt_mentions_kind(self) -> None:
-        prompt = (self.repo / "prompts" / "writer_episode_core_v1.md").read_text(encoding="utf-8")
+        prompt = (self.repo / "lisan" / "prompt_templates" / "writer_episode_core_v1.md").read_text(encoding="utf-8")
         self.assertIn("metadata as `kind` (not `subtype`)", prompt)

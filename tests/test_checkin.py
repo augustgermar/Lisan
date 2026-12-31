@@ -276,7 +276,7 @@ class ConversationPromptCheckinTests(unittest.TestCase):
     turns). The carve-out is load-bearing; pin it."""
 
     def test_prompt_carves_checkin_out_of_automatic_memory(self):
-        raw = (Path(__file__).resolve().parents[1] / "prompts" / "conversation_v1.md").read_text(encoding="utf-8")
+        raw = (Path(__file__).resolve().parents[1] / "lisan" / "prompt_templates" / "conversation_v1.md").read_text(encoding="utf-8")
         self.assertIn("CHECK-INS ARE THE ONE EXCEPTION", raw)
         self.assertIn("natural mentions too", raw)
         self.assertIn("never interpretation", raw)  # neutrality survives here too
