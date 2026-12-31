@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,13 @@ from ..paths import vault_root
 from ..prompts import load_prompt
 from ..providers.base import LisanLLM, LLMResponse, ProviderError
 from ..schemas import get_schema
+from ..tools.context_budget import (
+    PromptBudgetError,
+    RetrievalPacket,
+    RollingHistory,
+    budget_from_config,
+    fit_provider_prompt,
+)
 from ..tools.deixis import render_deixis
 from ..tools.primer_index import assistant_display_name
 from ..tools.structured import extract_json
@@ -30,6 +38,11 @@ def assistant_identity_block(vault: Path) -> str:
 DEFAULT_TOOL_PROMPT_BUDGET_CHARS = 120_000
 
 
+def _schema_allowance(schema: dict[str, Any] | None) -> int:
+    """Reserve the same serialized schema and wrapper at both packing boundaries."""
+    return 256 + len(json.dumps(schema, indent=2)) if schema else 0
+
+
 def _tool_prompt_budget(config: dict[str, Any] | None) -> int:
     raw = ((config or {}).get("conversation") or {}).get("max_tool_prompt_chars")
     try:
@@ -46,21 +59,25 @@ def _render_tool_rounds(rounds: list[dict[str, str]], budget: int) -> str:
     what it already did and can call again if it needs the data)."""
     if not rounds:
         return ""
-    elided = "[result elided to fit the context budget; call the tool again if you still need it]"
+    elided = (
+        "[result omitted to fit the context budget; this does not undo the action. "
+        "Do not repeat an action to recover its result.]"
+    )
     results = [r["result"] for r in rounds]
-    total = sum(len(r["call"]) + len(res) for r, res in zip(rounds, results))
-    i = 0
-    while total > budget and i < len(results) - 1:
-        total -= len(results[i]) - len(elided)
-        results[i] = elided
-        i += 1
-    parts = [
+    suffix = "\n\nContinue. If you have enough information, provide the final JSON response now."
+    prefixes = [
         "\n\nTOOL_CALL:\n" + r["call"]
         + (f"\n\nTOOL_STATUS: {r['status']}" if r.get("status") else "")
-        + "\n\nTOOL_RESULT:\n" + res
-        for r, res in zip(rounds, results)
+        + "\n\nTOOL_RESULT:\n" for r in rounds
     ]
-    return "".join(parts) + "\n\nContinue. If you have enough information, provide the final JSON response now."
+    total = sum(map(len, prefixes)) + sum(map(len, results)) + len(suffix)
+    i = 0
+    while total > budget and i < len(results) - 1:
+        if len(results[i]) > len(elided):
+            total -= len(results[i]) - len(elided)
+            results[i] = elided
+        i += 1
+    return "".join(p + r for p, r in zip(prefixes, results)) + suffix
 
 
 def invoke_tool(handler: Any, args: dict[str, Any], *, tool_name: str = "tool") -> Any:
@@ -96,6 +113,29 @@ class AgentResult:
     response: LLMResponse | None = None
     data: Any | None = None
     tool_calls: list[dict[str, Any]] | None = None
+    outcome_error: str | None = None
+
+
+class BudgetProviderError(ProviderError):
+    reason_code = "prompt_budget_exceeded"
+
+    def __init__(self, *, round_number: int, tool_dispatched: bool, detail_code: str, component: str):
+        super().__init__(f"prompt budget exceeded safely ({detail_code}; largest component: {component})")
+        self.round_number = round_number
+        self.tool_dispatched = tool_dispatched
+        self.detail_code = detail_code
+
+
+class _RenderedInput(str):
+    def __new__(
+        cls, text: str, component_chars: dict[str, int],
+        retrieval_span: tuple[int, int] | None, retrieval: RetrievalPacket | None,
+    ):
+        result = super().__new__(cls, text)
+        result.component_chars = component_chars
+        result.retrieval_span = retrieval_span
+        result.retrieval = retrieval
+        return result
 
 
 class SchemaParseError(RuntimeError):
@@ -137,25 +177,92 @@ class PromptAgent:
 
     def render_input(self, user_input: str, **kwargs: Any) -> str:
         rendered = self.prompt()
-        extras: list[str] = [f"ASSISTANT_IDENTITY:\n{assistant_identity_block(self.vault)}"]
+        counts = {
+            "fixed_instructions": len(rendered), "identity": 0, "history": 0,
+            "tools": 0, "retrieval": 0, "current_input": 0, "other": 0,
+        }
+        identity = f"\n\nASSISTANT_IDENTITY:\n{assistant_identity_block(self.vault)}"
+        counts["identity"] += len(identity)
+        rendered += identity
+        retrieval_span = None
+        retrieval = None
         for key, value in kwargs.items():
             if value is None or key in self._INTERNAL_KWARGS:
                 continue
+            prefix = f"\n\n{key.upper()}:\n"
             if key == "retrieved_context":
-                # Sentinel markers let the provider-prompt budget locate the
-                # retrieval block deterministically. Regexing rendered text
-                # for section headers is fragile: record bodies can contain
-                # ALL-CAPS: lines that look like headers and would truncate the
-                # trimmable region mid-block, turning a trimmable prompt into
-                # a spurious budget rejection.
-                value = (
-                    "[BEGIN RETRIEVED CONTEXT]\n" + str(value) + "\n[END RETRIEVED CONTEXT]"
-                )
-            extras.append(f"{key.upper()}:\n{value}")
-        if extras:
-            rendered += "\n\n" + "\n\n".join(extras)
-        rendered += "\n\nINPUT:\n" + user_input
-        return rendered
+                prefix += "[BEGIN RETRIEVED CONTEXT]\n"
+                body = str(value)
+                retrieval_span = (len(rendered) + len(prefix), len(rendered) + len(prefix) + len(body))
+                retrieval = value if isinstance(value, RetrievalPacket) else None
+                block = prefix + body + "\n[END RETRIEVED CONTEXT]"
+                component = "retrieval"
+            else:
+                block = prefix + str(value)
+                component = {
+                    "available_tools": "tools", "conversation": "history",
+                    "owner_profile": "identity", "self_story": "identity",
+                    "capabilities": "fixed_instructions", "interpretation_protocol": "fixed_instructions",
+                }.get(key, "other")
+            counts[component] += len(block)
+            rendered += block
+        prompt_input = "\n\nINPUT:\n" + user_input
+        counts["current_input"] = len(prompt_input)
+        return _RenderedInput(rendered + prompt_input, counts, retrieval_span, retrieval)
+
+    def _fit_prompt(
+        self, rendered: str, prompt: str, *, round_number: int, tool_dispatched: bool,
+        correlation_id: str, tool_results_chars: int = 0, schema: dict[str, Any] | None = None,
+    ) -> str:
+        from ..tools.log import log_error
+        from ..tools.tracing import get_current_turn_trace, record_prompt_budget
+
+        counts = dict(getattr(rendered, "component_chars", {"other": len(rendered)}))
+        counts["tool_results"] = tool_results_chars
+        counts["tools"] = counts.get("tools", 0) + len(prompt) - len(rendered) - tool_results_chars
+        # Some adapters append response schema instructions to the string
+        # they send, while others pass it separately. Reserve their largest
+        # wrapper conservatively even when routing/fallback can change.
+        schema_allowance = _schema_allowance(schema)
+        budget = budget_from_config(self.config)["budget_chars"]
+        event = {
+            "correlation_id": correlation_id, "round_number": round_number,
+            "tool_dispatched": tool_dispatched, "input_chars": len(prompt),
+            "budget_chars": budget, "schema_allowance_chars": schema_allowance,
+            "components_chars": counts,
+        }
+        try:
+            fitted, accounting = fit_provider_prompt(
+                prompt, budget_chars=budget - schema_allowance,
+                retrieval=getattr(rendered, "retrieval", None),
+                retrieval_span=getattr(rendered, "retrieval_span", None),
+            )
+        except PromptBudgetError as exc:
+            candidates = counts.items()
+            if exc.code in {"no_retrieval", "overhead"}:
+                candidates = [(key, value) for key, value in candidates if key != "retrieval"]
+            component = (
+                "retrieval" if exc.code in {"mandatory_retrieval", "protected_retrieval", "invalid_fences"}
+                else max(candidates, key=lambda item: item[1])[0]
+            )
+            event.update(exc.counts)
+            event.update({"rejection_code": exc.code, "oversized_component": component})
+            record_prompt_budget(event)
+            if get_current_turn_trace() is None:
+                # A background agent may not have turn tracing. The fallback
+                # log uses the same structured metadata, never prompt text.
+                try:
+                    log_error(self.vault, "agent.prompt_budget", ValueError(json.dumps(event)))
+                except OSError:
+                    pass
+            raise BudgetProviderError(
+                round_number=round_number, tool_dispatched=tool_dispatched,
+                detail_code=exc.code, component=component,
+            ) from exc
+        event.update(accounting)
+        event["budget_chars"] = budget
+        record_prompt_budget(event)
+        return fitted
 
     def complete_with_tools(
         self,
@@ -194,7 +301,7 @@ class PromptAgent:
         # it cannot be maintained by one file that does not append last.
         prompt = self.render_input(
             user_input,
-            available_tools=json.dumps(tools or [], indent=2, ensure_ascii=True) if tools else None,
+            available_tools=json.dumps(tools, ensure_ascii=True) if tools else None,
             **render_kwargs,
         )
         base_prompt = prompt
@@ -219,22 +326,39 @@ class PromptAgent:
         last_response: LLMResponse | None = None
         rounds: list[dict[str, str]] = []
         budget = _tool_prompt_budget(self.config)
+        # Prefer recent tool evidence over older conversation. Recalculate
+        # after rendering every call, status, trust fence and continuation.
+        history = render_kwargs.get("conversation")
+        turns = history if isinstance(history, RollingHistory) else RollingHistory([str(history or "")])
+        wrapper = base_prompt[len(prompt):]
+        ceiling = budget_from_config(self.config)["budget_chars"]
+        reserve = min(5120, budget, ceiling // 4) if tool_handlers else 0
+        schema_allowance = _schema_allowance(llm_schema)
+        correlation_id = uuid.uuid4().hex
+        tool_dispatched = False
         for iteration in range(max_iterations):
-            current_prompt = base_prompt + _render_tool_rounds(rounds, budget)
-            # Second, provider-level guard: the round budget above elides old
-            # tool results; this one fails closed (or trims retrieved context
-            # between its sentinels) if the whole prompt still cannot fit.
-            from ..tools.context_budget import PromptBudgetError, budget_from_config, fit_provider_prompt
-            context_budget = budget_from_config(self.config)
-            prompt_budget = context_budget["budget_chars"]
-            try:
-                current_prompt, budget_accounting = fit_provider_prompt(
-                    current_prompt, budget_chars=prompt_budget
-                )
-                from ..tools.tracing import record_prompt_budget
-                record_prompt_budget(budget_accounting)
-            except PromptBudgetError as exc:
-                raise ProviderError(f"prompt budget exceeded safely: {exc}") from exc
+            tool_rounds = _render_tool_rounds(rounds, budget)
+            if history and getattr(prompt, "retrieval_span", None):
+                start, end = prompt.retrieval_span
+                mandatory = prompt.retrieval.mandatory_chars if prompt.retrieval is not None else 0
+                # History can only shrink within a turn. Other blocks,
+                # especially action state and mandatory retrieval, stay intact.
+                headroom = ceiling - schema_allowance - len(base_prompt) + end - start - mandatory
+                excess = max(reserve, len(tool_rounds)) - headroom
+                if excess > 0:
+                    shorter = turns.bounded(len(render_kwargs["conversation"]) - excess)
+                    if len(shorter) < len(render_kwargs["conversation"]):
+                        render_kwargs["conversation"] = shorter
+                        prompt = self.render_input(
+                            user_input, available_tools=json.dumps(tools, ensure_ascii=True) if tools else None,
+                            **render_kwargs,
+                        )
+                        base_prompt = prompt + wrapper
+            current_prompt = self._fit_prompt(
+                prompt, base_prompt + tool_rounds, round_number=iteration + 1,
+                tool_dispatched=tool_dispatched, correlation_id=correlation_id,
+                tool_results_chars=len(tool_rounds), schema=llm_schema,
+            )
             try:
                 response = self.llm.complete(
                     current_prompt,
@@ -248,6 +372,8 @@ class PromptAgent:
                 from ..tools.log import log_error
                 log_error(self.vault, f"{self.name}.llm", exc)
                 if provider_error_mode == "raise":
+                    exc.round_number = iteration + 1
+                    exc.tool_dispatched = tool_dispatched
                     raise
                 fallback = self.fallback_output(user_input, significance=significance, **kwargs)
                 return AgentResult(text=fallback, response=None, data=self.parse_output(fallback), tool_calls=tool_log)
@@ -269,7 +395,10 @@ class PromptAgent:
                         f"non-JSON response from {response.provider}: {response.text[:120]!r}"
                     ))
                     fallback = self.fallback_output(user_input, significance=significance, **kwargs)
-                    return AgentResult(text=fallback, response=response, data=self.parse_output(fallback), tool_calls=tool_log)
+                    return AgentResult(
+                        text=fallback, response=response, data=self.parse_output(fallback), tool_calls=tool_log,
+                        outcome_error="invalid_final_output",
+                    )
                 return AgentResult(text=response.text, response=response, data=data, tool_calls=tool_log)
 
             for call in tool_calls:
@@ -289,6 +418,7 @@ class PromptAgent:
                     )
                 else:
                     try:
+                        tool_dispatched = True
                         result = invoke_tool(handler, args, tool_name=tool_name)
                         if isinstance(result, str) and result.startswith(f"Error: invalid arguments for {tool_name}:"):
                             dispatch_status = "dispatch_failed"
@@ -312,7 +442,10 @@ class PromptAgent:
             # actually happened so the owner can raise the ceiling or narrow
             # the task.
             limit_text = self.tool_limit_output(user_input, max_iterations, tool_log, **kwargs)
-            return AgentResult(text=limit_text, response=last_response, data=self.parse_output(limit_text), tool_calls=tool_log)
+            return AgentResult(
+                text=limit_text, response=last_response, data=self.parse_output(limit_text), tool_calls=tool_log,
+                outcome_error="tool_round_limit",
+            )
         fallback = self.fallback_output(user_input, significance=significance, **kwargs)
         return AgentResult(text=fallback, response=None, data=self.parse_output(fallback), tool_calls=tool_log)
 
@@ -335,8 +468,12 @@ class PromptAgent:
         render_kwargs = dict(kwargs)
         render_kwargs.pop("provider_error_mode", None)
         render_kwargs.pop("parse_error_mode", None)
-        prompt = self.render_input(user_input, **render_kwargs)
+        rendered = self.render_input(user_input, **render_kwargs)
         schema = schema or self.output_schema()
+        prompt = self._fit_prompt(
+            rendered, rendered, round_number=1, tool_dispatched=False,
+            correlation_id=uuid.uuid4().hex, schema=schema,
+        )
         try:
             response = self.llm.complete(
                 prompt,

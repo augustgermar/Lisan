@@ -123,7 +123,7 @@ latency_ms: 2340
 timestamp: 2026-05-03T14:30:00Z
 ```
 
-Prompts are versioned files in `prompts/`. Agent outputs are schema-validated. Model outputs are auditable.
+Prompts are versioned files in `lisan/prompt_templates/`. Agent outputs are schema-validated. Model outputs are auditable.
 
 ## 1.8 Memory Ingestion Firewall
 
@@ -1427,7 +1427,7 @@ lisan/
 ├── config/
 │   └── affect_terms.yaml    # Tunable affect term list for heuristic gate
 │
-├── prompts/                  # Versioned prompt files
+├── lisan/prompt_templates/                  # Versioned prompt files
 │   ├── listener_v1.md
 │   ├── elicitor_v1.md
 │   ├── writer_episode_v1.md

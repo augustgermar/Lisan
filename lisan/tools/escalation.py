@@ -212,8 +212,9 @@ def escalate_terminal_failure(
     *,
     vault: Path | None = None,
     db_path: Path | None = None,
+    notify_only: bool = False,
 ) -> dict[str, Any]:
-    """Walk the ladder for one terminally failed job. Never raises."""
+    """Walk the ladder, or report an occurrence that must not be replayed."""
     from .log import log_error
 
     vault = vault or vault_root()
@@ -224,6 +225,16 @@ def escalate_terminal_failure(
         chat_id = int(chat_id) if chat_id is not None else None
         job_type = str(job.get("job_type") or "")
         description = _job_description(job)
+
+        if notify_only:
+            out["notified"] = _notify_owner(
+                f"⚠️ A scheduled prompt failed: {description}\n"
+                f"Reason: {str(error)[:200]}. Earlier tool effects may be unknown. "
+                "I won't replay this occurrence.",
+                chat_id=chat_id,
+                vault=vault,
+            )
+            return out
 
         if payload.get(SECOND_CHANCE_KEY):
             # Rung 2: the retry failed too. Investigation, not a third try.

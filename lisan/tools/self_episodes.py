@@ -67,7 +67,7 @@ def job_events(db_path: Path | None = None) -> list[SelfEvent]:
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
-                "SELECT id, job_type, status, payload_json, finished_at, error, attempts "
+                "SELECT id, job_type, status, payload_json, result_json, finished_at, error, attempts "
                 "FROM jobs WHERE job_type IN ({q}) AND status IN ('succeeded','failed') "
                 "AND finished_at IS NOT NULL".format(q=",".join("?" * len(BIOGRAPHY_JOB_TYPES))),
                 BIOGRAPHY_JOB_TYPES,
@@ -91,11 +91,23 @@ def job_events(db_path: Path | None = None) -> list[SelfEvent]:
             # A brief is a whole prompt; the biography wants its first line.
             subject = " ".join(subject.splitlines()[:1])[:160]
         kind = "plan" if row["job_type"] == "plan.run" else "task"
+        try:
+            result = json.loads(row["result_json"] or "{}")
+        except json.JSONDecodeError:
+            result = {}
+        result = result if isinstance(result, dict) else {}
         if row["status"] == "succeeded":
             if kind == "plan":
+                # Intermediate step or fanout bookkeeping is not a plan completion.
+                if result.get("status") not in (None, "completed"):
+                    continue
                 narration = "{{self}} completed a multi-step plan for {{principal}}"
             elif row["job_type"] == "agent.delegate":
                 narration = "{{self}} delegated a task to a worker for {{principal}}, and it finished"
+            elif row["job_type"] == "task.prompt":
+                narration = "{{self}} generated a scheduled response for {{principal}}"
+                if result.get("delivered") is True:
+                    narration = "{{self}} generated and delivered a scheduled response for {{principal}}"
             else:
                 narration = "{{self}} carried out a scheduled task for {{principal}}"
             if subject:
@@ -106,6 +118,8 @@ def job_events(db_path: Path | None = None) -> list[SelfEvent]:
             what = f' "{subject}"' if subject else ""
             if row["job_type"] == "agent.delegate":
                 narration = f"{{{{self}}}} delegated a task to a worker{what}, and it failed"
+            elif row["job_type"] == "task.prompt" and result.get("generation_status") == "generated":
+                narration = f"{{{{self}}}} generated a scheduled response{what} but could not confirm delivery"
             else:
                 narration = (
                     f"{{{{self}}}} tried to run a {row['job_type']} job{what} and failed "

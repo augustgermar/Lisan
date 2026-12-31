@@ -28,6 +28,7 @@ from typing import Any
 
 from ..config import load_config
 from .db import connect as _db_connect
+from .task_outcomes import OccurrenceFailure, classify_chat_result, external_effects
 
 TASK_JOB_TYPES = {"task.reminder", "task.prompt", "task.run_codex"}
 
@@ -356,8 +357,8 @@ def list_tasks(*, db_path: Path | None = None, limit: int = 100) -> list[dict[st
     from .jobs import list_jobs
 
     tasks = [job for job in list_jobs(limit=5000, db_path=db_path) if job.get("job_type") in TASK_JOB_TYPES]
-    pending = [job for job in tasks if job.get("status") in {"queued", "retry_wait", "running"}]
-    finished = [job for job in tasks if job.get("status") not in {"queued", "retry_wait", "running"}]
+    pending = [job for job in tasks if job.get("status") in {"held", "pending_recurrence", "queued", "retry_wait", "running"}]
+    finished = [job for job in tasks if job.get("status") not in {"held", "pending_recurrence", "queued", "retry_wait", "running"}]
     pending.sort(key=lambda job: str(job.get("scheduled_for") or ""))
     finished.sort(key=lambda job: str(job.get("finished_at") or ""), reverse=True)
     return (pending + finished)[:limit]
@@ -422,7 +423,17 @@ def run_task_job(
         message = task_body(job_type, payload)
         if not message:
             raise ValueError("task.reminder requires a message")
-        deliver(_with_late_note(f"⏰ Reminder: {message}", payload), chat_id)
+        try:
+            if deliver(_with_late_note(f"⏰ Reminder: {message}", payload), chat_id) is False:
+                raise RuntimeError("missing delivery acknowledgment")
+        except _DeliveryNotStarted:
+            raise  # Safe to follow the ordinary preflight retry policy.
+        except Exception:
+            # A timeout can follow acceptance of all or part of a reminder.
+            raise OccurrenceFailure(
+                "delivery_uncertain", "reminder delivery not confirmed",
+                result={"delivery_status": "uncertain", "delivered": None, "effects_status": "unknown"},
+            ) from None
         return {"delivered": True, "message": message}
 
     if job_type == "task.prompt":
@@ -432,24 +443,45 @@ def run_task_job(
         if not prompt:
             raise ValueError("task.prompt requires a prompt")
         conversation_id = f"scheduled-{job.get('id')}"
-        result = _process_chat_turn(
-            vault=vault,
-            conversation_id=conversation_id,
-            text=prompt,
-            provider=provider,
-            model=model,
-            db_path=db_path,
-        )
-        response = str(result.get("response") or "").strip()
-        if not response:
-            error = str(result.get("error") or "the pipeline produced no response").strip()
-            response = f"The scheduled task ran but failed: {error}"
-        # Delivery IS the task for a scheduled prompt — an undelivered
-        # response is a silent failure. Re-running the pipeline on retry is
-        # cheap and safe, unlike codex below, so let a delivery error fail
-        # the job and walk the escalation ladder.
-        deliver(_with_late_note(f"⏰ Scheduled: {prompt}\n\n{response}", payload), chat_id)
-        return {"response": response, "delivered": True, "conversation_id": conversation_id}
+        try:
+            result = _process_chat_turn(
+                vault=vault,
+                conversation_id=conversation_id,
+                text=prompt,
+                provider=provider,
+                model=model,
+                db_path=db_path,
+                unattended=True,
+            )
+        except Exception:
+            result = {"error": True}
+        failure = classify_chat_result(result)
+        outcome = {
+            "conversation_id": conversation_id,
+            "effects_status": external_effects(result),
+            "delivered": False,
+            "delivery_status": "not_attempted",
+        }
+        if isinstance(result.get("round_number"), int):
+            outcome["round_number"] = result["round_number"]
+        if failure is not None:
+            outcome.update(generation_status="failed", failure_notice_status="pending")
+            raise OccurrenceFailure(failure.code, str(failure), result=outcome, notify=True)
+
+        response = result["response"].strip()
+        outcome.update(response=response, generation_status="generated")
+        try:
+            if deliver(_with_late_note(f"⏰ Scheduled: {prompt}\n\n{response}", payload), chat_id) is False:
+                raise RuntimeError("transport did not confirm delivery")
+        except Exception:
+            # A timeout can happen after acceptance (or after the first chunk).
+            # Preserve generated output and don't send again or rerun the tools.
+            outcome.update(delivery_status="uncertain", delivered=None)
+            raise OccurrenceFailure(
+                "delivery_uncertain", "response generated; delivery not confirmed", result=outcome,
+            ) from None
+        outcome.update(delivered=True, delivery_status="acknowledged")
+        return outcome
 
     if job_type == "task.run_codex":
         from .execution_tools import run_codex
@@ -468,9 +500,15 @@ def run_task_job(
             db_path=db_path,
             provider=provider,
             model=model,
+            raise_on_error=True,
         )
         summary = result_text if len(result_text) <= 2000 else result_text[:1997] + "..."
         delivered = _best_effort_deliver(deliver, _with_late_note(f"⏰ Scheduled codex task: {task}\n\n{summary}", payload), chat_id)
+        if not delivered:
+            raise OccurrenceFailure(
+                "delivery_uncertain", "executor completed, delivery unconfirmed",
+                result={"delivery_status": "uncertain", "delivered": None, "effects_status": "unknown"},
+            )
         return {"result": result_text, "delivered": delivered}
 
     raise ValueError(f"not a task job type: {job_type}")
@@ -486,13 +524,16 @@ def _with_late_note(text: str, payload: dict[str, Any]) -> str:
 def _best_effort_deliver(deliver: Callable[[str, int | None], Any], text: str, chat_id: int | None) -> bool:
     """Codex tasks did their real work already, with side effects a retry
     would repeat — a delivery hiccup surfaces in the job result instead of
-    failing (and re-running) the whole job. Prompt tasks deliberately do
-    NOT use this: their delivery is the task."""
+    failing (and re-running) the whole job. Prompt tasks preserve a separate
+    durable generation/delivery outcome instead."""
     try:
-        deliver(text, chat_id)
-        return True
+        return deliver(text, chat_id) is not False
     except Exception:
         return False
+
+
+class _DeliveryNotStarted(RuntimeError):
+    """Preflight failed before the transport could send anything."""
 
 
 def _deliver_owner_message(
@@ -518,7 +559,7 @@ def _deliver_owner_message(
         # owner's phone six times with a test fixture's deliberate parse
         # failure. Raising (not silently succeeding) keeps the caller's books
         # honest: the message was NOT delivered.
-        raise RuntimeError("outbound delivery disabled by LISAN_NO_OUTBOUND")
+        raise _DeliveryNotStarted("outbound delivery disabled by LISAN_NO_OUTBOUND")
 
     from ..paths import _looks_like_a_test_process
 
@@ -535,12 +576,12 @@ def _deliver_owner_message(
         # exercises the paths *below* this guard sets LISAN_ALLOW_TEST_OUTBOUND
         # and makes sending impossible some other way (an empty config), so the
         # opt-out is explicit at the call site rather than ambient.
-        raise RuntimeError("outbound delivery refused: this is a test process")
+        raise _DeliveryNotStarted("outbound delivery refused: this is a test process")
 
     config = config or load_config()
     token, allowed = _resolve_settings(config)
     if not token or not allowed:
-        raise RuntimeError(
+        raise _DeliveryNotStarted(
             "telegram is not configured; cannot deliver a scheduled message. "
             "Run `lisan telegram setup`."
         )

@@ -25,6 +25,7 @@ from lisan.tools.jobs import (
     DEFERRAL_COUNT_KEY,
     MAX_DEFERRALS,
     JobDeferred,
+    _promote_ready_retry_wait_jobs,
     claim_next_job,
     defer_job,
     enqueue_job,
@@ -58,7 +59,7 @@ class DeferJobTests(unittest.TestCase):
         job = self._claimed_job()
         self.assertEqual(job["attempts"], 1)
 
-        deferred = defer_job(job["id"], "waiting on mid-run jobs", retry_after_seconds=300, db_path=self.db_path)
+        deferred = defer_job(job["id"], "waiting on mid-run jobs", retry_after_seconds=300, db_path=self.db_path, attempt_id=job["attempt_id"])
 
         self.assertEqual(deferred["status"], "retry_wait")
         self.assertEqual(deferred["attempts"], 0, "a deferral must not spend an attempt")
@@ -69,24 +70,30 @@ class DeferJobTests(unittest.TestCase):
         """The 08-16 shape: zero backoff meant the retry re-fired while the
         condition it was waiting on was still true."""
         job = self._claimed_job()
-        defer_job(job["id"], "still busy", retry_after_seconds=300, db_path=self.db_path)
+        defer_job(job["id"], "still busy", retry_after_seconds=300, db_path=self.db_path, attempt_id=job["attempt_id"])
         self.assertIsNone(claim_next_job("worker.test", db_path=self.db_path))
 
     def test_deferrals_accumulate_in_the_payload(self) -> None:
         job = self._claimed_job()
         for expected in (1, 2, 3):
-            defer_job(job["id"], "busy", retry_after_seconds=1, db_path=self.db_path)
+            defer_job(job["id"], "busy", retry_after_seconds=1, db_path=self.db_path, attempt_id=job["attempt_id"])
             self.assertEqual(get_job(job["id"], db_path=self.db_path)["payload"][DEFERRAL_COUNT_KEY], expected)
-            claim_next_job("worker.test", db_path=self.db_path)
+            due = _parse(get_job(job["id"], db_path=self.db_path)["scheduled_for"])
+            with patch("lisan.tools.jobs._now", return_value=due):
+                _promote_ready_retry_wait_jobs(self.db_path)
+                job = claim_next_job("worker.test", db_path=self.db_path)
 
     def test_bounded_waiting_ends_in_a_terminal_failure(self) -> None:
         """Waiting forever is its own silent failure. Once the budget is
         spent the job fails for real and takes the escalation ladder."""
         job = self._claimed_job()
         for _ in range(MAX_DEFERRALS):
-            defer_job(job["id"], "busy", retry_after_seconds=1, db_path=self.db_path)
-            claim_next_job("worker.test", db_path=self.db_path)
-        final = defer_job(job["id"], "busy", retry_after_seconds=1, db_path=self.db_path)
+            defer_job(job["id"], "busy", retry_after_seconds=1, db_path=self.db_path, attempt_id=job["attempt_id"])
+            due = _parse(get_job(job["id"], db_path=self.db_path)["scheduled_for"])
+            with patch("lisan.tools.jobs._now", return_value=due):
+                _promote_ready_retry_wait_jobs(self.db_path)
+                job = claim_next_job("worker.test", db_path=self.db_path)
+        final = defer_job(job["id"], "busy", retry_after_seconds=1, db_path=self.db_path, attempt_id=job["attempt_id"])
         self.assertEqual(final["status"], "failed")
         self.assertIn(f"deferred {MAX_DEFERRALS} times", final["error"])
 
@@ -245,6 +252,151 @@ class TierBlockedJobsDeferTests(unittest.TestCase):
         with self._deny():
             summary = run_jobs_worker(vault=self.vault, db_path=self.db_path)
         self._assert_deferred(job_id, summary)
+
+    # --- enrichment.seek non-tier non-success results (same class as blocked) ---
+
+    def _enrichment_job(self, entity: Path) -> str:
+        return enqueue_job(
+            "enrichment.seek",
+            {"vault": str(self.vault), "entity_path": str(entity), "loop_id": "l1",
+             "deficit_id": "d1", "deficit": "who is X"},
+            db_path=self.db_path,
+        )
+
+    def _cap_config(self, cap: int):
+        return patch("lisan.config.load_config", return_value={"enrichment": {"daily_cap": cap}})
+
+    def _fill_ledger(self, rows: int) -> None:
+        from lisan.utils import today_iso
+        audit = self.vault / "reports" / "enrichment-audit.jsonl"
+        audit.parent.mkdir(parents=True, exist_ok=True)
+        audit.write_text(
+            "".join(f'{{"date":"{today_iso()}","terminal_outcome":"unresolved","stop_ring":"owner"}}\n'
+                    for _ in range(rows)),
+            encoding="utf-8",
+        )
+
+    def test_budget_exhausted_enrichment_seek_defers_not_succeeds(self) -> None:
+        entity = self.vault / "entity.md"
+        entity.write_text("x", encoding="utf-8")
+        self._fill_ledger(1)
+        job_id = self._enrichment_job(entity)
+        with self._allow(), self._cap_config(1):
+            summary = run_jobs_worker(vault=self.vault, db_path=self.db_path)
+        job = get_job(job_id, db_path=self.db_path)
+        self.assertNotEqual(job["status"], "succeeded", "budget_exhausted was consumed as succeeded")
+        self.assertEqual(job["status"], "retry_wait")
+        self.assertEqual(job["attempts"], 0, "a cap deferral must not spend an attempt")
+        self.assertIn("daily", job["error"])
+        self.assertEqual(summary["deferral_count"], 1)
+        self.assertEqual(summary["success_count"], 0)
+        self.assertEqual(summary["failure_count"], 0)
+        self.assertGreater(_parse(job["scheduled_for"]), datetime.now(UTC))
+
+    def test_budget_deferral_waits_for_the_cap_to_reset_not_an_hour(self) -> None:
+        from lisan.tools.jobs import _enrichment_budget_deferral
+        exc = _enrichment_budget_deferral("daily enrichment cap reached")
+        self.assertIsInstance(exc, JobDeferred)
+        self.assertGreaterEqual(exc.retry_after_seconds, 60)
+        self.assertLessEqual(exc.retry_after_seconds, 86400 + 600)
+
+    def test_missing_entity_enrichment_seek_fails_visibly(self) -> None:
+        job_id = self._enrichment_job(self.vault / "does-not-exist.md")
+        with self._allow(), self._cap_config(5):
+            summary = run_jobs_worker(vault=self.vault, db_path=self.db_path)
+        job = get_job(job_id, db_path=self.db_path)
+        self.assertNotEqual(job["status"], "succeeded", "entity_path_missing was consumed as succeeded")
+        self.assertIn("entity_path_missing", job["error"])
+        self.assertEqual(summary["success_count"], 0)
+        self.assertGreaterEqual(summary["failure_count"], 1)
+        self.assertEqual(job["status"], "failed", "must end failed (terminal, escalates), not wait forever")
+        self.assertEqual(job["attempts"], job["max_attempts"], "a real failure spends attempts")
+
+    def test_enrichment_seek_still_succeeds_under_the_cap(self) -> None:
+        """Other side of the gate: a real result is still recorded as succeeded."""
+        entity = self.vault / "entity.md"
+        entity.write_text("x", encoding="utf-8")
+        job_id = self._enrichment_job(entity)
+        with (
+            self._allow(),
+            patch("lisan.tools.enrichment.seek", return_value={"status": "resolved", "source": "vault"}),
+        ):
+            summary = run_jobs_worker(vault=self.vault, db_path=self.db_path)
+        self.assertEqual(get_job(job_id, db_path=self.db_path)["status"], "succeeded")
+        self.assertEqual(summary["failure_count"], 0)
+        self.assertEqual(summary["deferral_count"], 0)
+
+    def _seed_payload(self, job_id: str, **extra) -> None:
+        import json
+
+        from lisan.tools.jobs import _connect
+        conn = _connect(self.db_path)
+        row = conn.execute("SELECT payload_json FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        payload = json.loads(row["payload_json"])
+        payload.update(extra)
+        conn.execute("UPDATE jobs SET payload_json = ? WHERE id = ?", (json.dumps(payload), job_id))
+        conn.commit()
+        conn.close()
+
+    def test_prior_tier_waiting_does_not_spend_the_budget_allowance(self) -> None:
+        """Codex finding on PR #29: a job that already waited many hours on the
+        action tier must still get its own budget deferrals afterwards."""
+        from lisan.tools.jobs import DEFERRAL_COUNT_KEY
+        entity = self.vault / "entity.md"
+        entity.write_text("x", encoding="utf-8")
+        self._fill_ledger(1)
+        job_id = self._enrichment_job(entity)
+        self._seed_payload(job_id, **{DEFERRAL_COUNT_KEY: 100})  # 100 hourly tier waits
+        with self._allow(), self._cap_config(1):
+            summary = run_jobs_worker(vault=self.vault, db_path=self.db_path)
+        job = get_job(job_id, db_path=self.db_path)
+        self.assertEqual(job["status"], "retry_wait", job.get("error"))
+        self.assertEqual(summary["failure_count"], 0)
+
+    def test_budget_deferrals_are_still_bounded_by_their_own_counter(self) -> None:
+        """Other side: the budget wait must still end (7 deferrals), not wait forever."""
+        entity = self.vault / "entity.md"
+        entity.write_text("x", encoding="utf-8")
+        self._fill_ledger(1)
+        job_id = self._enrichment_job(entity)
+        self._seed_payload(job_id, **{"deferred_count:budget": 7})
+        with self._allow(), self._cap_config(1):
+            summary = run_jobs_worker(vault=self.vault, db_path=self.db_path)
+        job = get_job(job_id, db_path=self.db_path)
+        self.assertEqual(job["status"], "failed")
+        self.assertGreaterEqual(summary["failure_count"], 1)
+
+    def test_budget_waiting_does_not_spend_the_tier_allowance(self) -> None:
+        """Symmetry: seven budget deferrals leave the tier wait's allowance intact."""
+        entity = self.vault / "entity.md"
+        entity.write_text("x", encoding="utf-8")
+        job_id = self._enrichment_job(entity)
+        self._seed_payload(job_id, **{"deferred_count:budget": 7})
+        with self._deny():
+            run_jobs_worker(vault=self.vault, db_path=self.db_path)
+        job = get_job(job_id, db_path=self.db_path)
+        self.assertEqual(job["status"], "retry_wait", job.get("error"))
+        self.assertIn("blocked by action tier", job["error"])
+
+    def test_budget_deferred_enrichment_runs_once_the_cap_clears(self) -> None:
+        entity = self.vault / "entity.md"
+        entity.write_text("x", encoding="utf-8")
+        self._fill_ledger(1)
+        job_id = self._enrichment_job(entity)
+        with self._allow(), self._cap_config(1):
+            run_jobs_worker(vault=self.vault, db_path=self.db_path)
+        from lisan.tools.jobs import _connect
+        conn = _connect(self.db_path)
+        conn.execute("UPDATE jobs SET scheduled_for = '2000-01-01T00:00:00Z' WHERE id = ?", (job_id,))
+        conn.commit()
+        conn.close()
+        with (
+            self._allow(),
+            patch("lisan.tools.enrichment.seek", return_value={"status": "resolved"}),
+        ):
+            run_jobs_worker(vault=self.vault, db_path=self.db_path)
+        final = get_job(job_id, db_path=self.db_path)
+        self.assertEqual(final["status"], "succeeded", final.get("error"))
 
     def test_deferred_job_runs_once_tier_is_raised(self) -> None:
         """Raising the tier later re-runs the job (the consumed-work defect)."""

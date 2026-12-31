@@ -192,8 +192,9 @@ class ProgressRendererTests(unittest.TestCase):
         self.renderer({"kind": "codex", "event": "heartbeat", "elapsed_ms": 45000, "detail": "still running: pytest"})
         joined = "\n".join(self.lines)
         self.assertIn("✎ update /tmp/a.py", joined)
-        self.assertIn("✗ Your workspace is out of credits.", joined)
-        self.assertIn("✗ Codex turn failed: out of credits", joined)
+        self.assertIn("✗ Execution failed", joined)
+        self.assertNotIn("out of credits", joined)
+        self.assertIn("✗ Codex turn failed: Execution failed", joined)
         self.assertIn("done · 1.8s · 12.3k in / 800 out", joined)
         self.assertIn("… still working · 45s · still running: pytest", joined)
 

@@ -43,8 +43,125 @@ DEFAULT_MAX_CHUNKS = 12
 DEFAULT_FINAL_CONTEXT_CHARS = 180_000
 
 
+class RollingHistory(str):
+    """Keep source turn boundaries even when a single message spans lines."""
+
+    def __new__(cls, turns: list[str]):
+        history = super().__new__(cls, "\n".join(turns))
+        history.turns = tuple(turns)
+        return history
+
+    def bounded(self, limit: int) -> str:
+        if len(self) <= limit:
+            return str(self)
+        note = "[Older conversation omitted. Verify unresolved actions before acting.]"
+        if len(note) > limit:
+            return note
+        kept = []
+        used = len(note)
+        for turn in reversed(self.turns):
+            used += len(turn) + 1
+            if used > limit:
+                break
+            kept.append(turn)
+        return "\n".join([note, *reversed(kept)])
+
+
 class PromptBudgetError(ValueError):
     """The complete provider prompt cannot fit without dropping safety data."""
+
+    def __init__(self, message: str, *, code: str, **counts: int):
+        super().__init__(message)
+        self.code = code
+        self.counts = counts
+
+
+@dataclass(frozen=True)
+class RetrievalBlock:
+    """A complete rendered record with its heading, trust label and rank."""
+
+    heading: str
+    text: str
+    rank: int
+
+
+@dataclass(frozen=True)
+class RetrievalPacket:
+    """Trusted framing and contradictions are mandatory; ranked records are whole."""
+
+    prefix: str
+    records: tuple[RetrievalBlock, ...]
+    suffix: str = ""
+    budget_chars: int | None = None
+
+    def _render(self, selected: set[int]) -> str:
+        sections = [self.prefix]
+        heading = None
+        for index, record in enumerate(self.records):
+            if index not in selected:
+                continue
+            if heading != record.heading:
+                heading = record.heading
+                sections.append(heading)
+            sections.append(record.text)
+        sections.append(self.suffix)
+        return "\n\n".join(part for part in sections if part)
+
+    @property
+    def mandatory_chars(self) -> int:
+        return len(self._render(set()))
+
+    def __str__(self) -> str:
+        return self._render(set(range(len(self.records))))
+
+    def pack(self, available: int) -> tuple[str, dict[str, Any]]:
+        limit = min(available, self.budget_chars) if self.budget_chars is not None else available
+        full = str(self)
+        retrieved_chars = len(full)
+        if retrieved_chars <= limit:
+            return full, {
+                "retrieved_chars": retrieved_chars, "included_chars": retrieved_chars, "omitted": [],
+            }
+        selected: set[int] = set()
+        mandatory = self._render(selected)
+        if len(mandatory) > limit:
+            raise PromptBudgetError(
+                "mandatory retrieval framing and contradictions exceed budget",
+                code="mandatory_retrieval", mandatory_retrieval_chars=len(mandatory),
+                retrieval_budget_chars=limit,
+            )
+        bounded = mandatory
+        # Lower-ranked evidence can still be useful. If a better match
+        # was skipped, make that gap visible before admitting a substitute.
+        gap = "\n\n[Higher-ranked evidence omitted. Check canonical records before acting.]"
+        skipped = False
+        used_gap = False
+        for index in sorted(range(len(self.records)), key=lambda i: (self.records[i].rank, i)):
+            with_candidate = self._render(selected | {index})
+            if len(with_candidate) + (len(gap) if skipped else 0) <= limit:
+                selected.add(index)
+                bounded = with_candidate
+                used_gap = skipped
+            else:
+                skipped = True
+        if used_gap:
+            bounded += gap
+        dropped = len(self.records) - len(selected)
+        marker = f"[{dropped} retrieval record(s) omitted; consult canonical records for more.]"
+        if dropped and not used_gap:
+            separator = "\n\n" if bounded else ""
+            # Keep every record that fits before choosing a notice that fits.
+            # In the exact-fit case, the out-of-band count is still present.
+            for notice in (marker, "[more records omitted]", "[…]"):
+                if len(bounded + separator + notice) <= limit:
+                    bounded += separator + notice
+                    break
+        return bounded, {
+            "retrieved_chars": retrieved_chars,
+            "included_chars": len(bounded),
+            "omitted": ["whole_retrieval_records"] if dropped else [],
+            "omitted_record_count": dropped,
+        }
 
 
 @dataclass(frozen=True)
@@ -151,48 +268,78 @@ def bound_final_context(text: str, *, budget_chars: int) -> tuple[str, dict[str,
                          "omitted": ["entire_retrieved_context"]}
     keep = budget_chars - len(marker)
     head = keep * 2 // 3
-    bounded = text[:head] + marker + text[-(keep - head):]
+    tail = keep - head
+    bounded = text[:head] + marker + (text[-tail:] if tail else "")
     return bounded, {
         "retrieved_chars": len(text), "included_chars": len(bounded),
         "omitted": ["middle_of_retrieved_context"],
     }
 
 
-def fit_provider_prompt(prompt: str, *, budget_chars: int) -> tuple[str, dict[str, Any]]:
-    """Fit a fully rendered prompt, trimming only retrieved context.
+_RETRIEVAL_SPAN = re.compile(
+    r"RETRIEVED_CONTEXT:\n\[BEGIN RETRIEVED CONTEXT\]\n(.*?)\n\[END RETRIEVED CONTEXT\]",
+    re.S,
+)
+_TRUST_FENCE = re.compile(r"^\[(BEGIN|END) (UNTRUSTED|UNKNOWN-TRUST|TOOL RESULT)\b", re.M)
+_CONTRADICTIONS_HEADING = re.compile(r"^(?:#+[ \t]+)?Active Contradictions\b", re.M)
 
-    The retrieval block is located by the sentinel markers that
-    ``PromptAgent.render_input`` wraps around it — never by regexing for
-    section headers, which record bodies can mimic. Stable instructions,
-    tool schemas, conversation history, and output headroom are never
-    truncated. If safety markers or unresolved contradiction headings would
-    be omitted, reject the prompt instead.
+
+def fit_provider_prompt(
+    prompt: str,
+    *,
+    budget_chars: int,
+    retrieval: RetrievalPacket | None = None,
+    retrieval_span: tuple[int, int] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Fit a rendered prompt without slicing structured retrieval or its trust labels.
+
+    Production rendering supplies the exact retrieval span. The sentinel
+    fallback supports older callers with plain strings; protected raw
+    retrieval must fit whole because its record boundaries are unknown.
     """
-    if len(prompt) <= budget_chars:
+    if retrieval_span is None and retrieval is None and len(prompt) <= budget_chars:
         return prompt, {"prompt_chars": len(prompt), "budget_chars": budget_chars, "trimmed": False}
-    match = re.search(
-        r"RETRIEVED_CONTEXT:\n\[BEGIN RETRIEVED CONTEXT\]\n(.*?)\n\[END RETRIEVED CONTEXT\]",
-        prompt,
-        re.S,
-    )
-    if match is None:
-        raise PromptBudgetError("provider prompt exceeds budget and has no safely trimmable retrieval block")
-    context = match.group(1)
+    if retrieval_span is None:
+        match = _RETRIEVAL_SPAN.search(prompt)
+        if match is None:
+            raise PromptBudgetError(
+                "provider prompt exceeds budget and has no safely trimmable retrieval block",
+                code="no_retrieval", available_retrieval_chars=budget_chars - len(prompt),
+            )
+        retrieval_span = match.span(1)
+    start, end = retrieval_span
+    context = prompt[start:end]
     available = budget_chars - (len(prompt) - len(context))
-    if available <= 0:
-        raise PromptBudgetError("provider prompt overhead exceeds budget")
-    bounded, accounting = bound_final_context(context, budget_chars=available)
-    for marker in ("[BEGIN UNTRUSTED CONTENT", "[END UNTRUSTED CONTENT", "Active Contradictions"):
-        if marker in context and marker not in bounded:
-            raise PromptBudgetError(f"trimming would omit protected retrieval marker: {marker}")
-    fitted = prompt[:match.start(1)] + bounded + prompt[match.end(1):]
+    if available < 0:
+        raise PromptBudgetError(
+            "provider prompt overhead exceeds budget", code="overhead",
+            available_retrieval_chars=available,
+        )
+    if retrieval is not None:
+        bounded, accounting = retrieval.pack(available)
+    else:
+        fences: list[str] = []
+        protected = False
+        for edge, label in _TRUST_FENCE.findall(context):
+            protected = True
+            if edge == "BEGIN":
+                fences.append(label)
+            elif not fences or fences.pop() != label:
+                raise PromptBudgetError("retrieval trust fences do not pair", code="invalid_fences")
+        if fences:
+            raise PromptBudgetError("retrieval trust fences do not pair", code="invalid_fences")
+        if len(context) > available and (protected or _CONTRADICTIONS_HEADING.search(context)):
+            raise PromptBudgetError(
+                "protected retrieval has no safe record boundaries for trimming",
+                code="protected_retrieval", available_retrieval_chars=available,
+            )
+        bounded, accounting = bound_final_context(context, budget_chars=available)
+    fitted = prompt[:start] + bounded + prompt[end:]
     if len(fitted) > budget_chars:
-        raise PromptBudgetError("provider prompt remains over budget after retrieval trimming")
+        raise PromptBudgetError("provider prompt remains over budget after retrieval packing", code="over_budget")
     return fitted, {
-        "prompt_chars": len(fitted), "budget_chars": budget_chars, "trimmed": True,
-        "retrieved_chars": accounting["retrieved_chars"],
-        "included_chars": accounting["included_chars"],
-        "omitted": accounting["omitted"],
+        "prompt_chars": len(fitted), "budget_chars": budget_chars,
+        "available_retrieval_chars": available, "trimmed": bounded != context, **accounting,
     }
 
 

@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 from lisan.paths import ensure_repo_layout, vault_root
 from lisan.tools.job_policy import which_jobs_for_turn
-from lisan.tools.jobs import enqueue_job, get_job, mark_job_succeeded
+from lisan.tools.jobs import claim_next_job, enqueue_job, mark_job_succeeded
 
 
 class PostTurnIndexPolicyTests(unittest.TestCase):
@@ -57,8 +57,9 @@ class PostTurnIndexPolicyTests(unittest.TestCase):
         self.assertEqual(rebuilds[0]["priority"], 95)
         # Mark one successful run; the net must rest for 24h.
         job_id = enqueue_job("index.rebuild_all", {"vault": str(self.vault)}, db_path=self.db)
-        claimed = get_job(job_id, db_path=self.db)
-        mark_job_succeeded(claimed["id"], result={}, db_path=self.db)
+        claimed = claim_next_job("fixture", db_path=self.db)
+        self.assertEqual(claimed["id"], job_id)
+        mark_job_succeeded(claimed["id"], result={}, db_path=self.db, attempt_id=claimed["attempt_id"])
         jobs = {j["job_type"] for j in which_jobs_for_turn(self._metadata(), db_path=self.db)}
         self.assertNotIn("index.rebuild_all", jobs)
 

@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..config import load_config
 from ..paths import sqlite_path, vault_root
 from ..utils import approx_token_count
 from ..utils import utc_now_iso as _iso_now
@@ -68,6 +69,7 @@ class TurnTrace:
     llm_calls: list[dict[str, Any]] = field(default_factory=list)
     prompt_budget_events: list[dict[str, Any]] = field(default_factory=list)
     trace_path: str | None = None
+    retain_text: bool = False
 
     def add_step(self, step: str) -> None:
         if step and step not in self.inline_steps:
@@ -113,9 +115,22 @@ class TurnTrace:
         self.elapsed_ms = max(0, int((time.monotonic() - self.started_at_monotonic) * 1000))
 
     def as_dict(self) -> dict[str, Any]:
+        calls = self.llm_calls
+        steps = self.inline_steps
+        if not self.retain_text:
+            # An adapter error may echo arbitrary owner text or tool output.
+            # Select known scalar metadata; don't recursively copy arbitrary
+            # fields and hope to recognize every spelling of a message.
+            fields = (
+                "call_name", "provider", "model", "prompt_token_estimate",
+                "output_token_estimate", "elapsed_ms", "success", "error_type",
+            )
+            calls = [{key: call[key] for key in fields if key in call and isinstance(call[key], (bool, int, str))}
+                     for call in calls]
+            steps = ["tool.dispatch" if step.startswith("tool.") else step for step in steps]
         return {
             "turn_id": self.turn_id,
-            "user_text": self.user_text,
+            "user_text": self.user_text if self.retain_text else "",
             "turn_classification": self.turn_classification,
             "fast_path_used": self.fast_path_used,
             "created_at": self.created_at,
@@ -125,8 +140,8 @@ class TurnTrace:
             "retrieval_record_count": self.retrieval_record_count,
             "graph_expanded_count": self.graph_expanded_count,
             "jobs_queued": self.jobs_queued,
-            "inline_steps": list(self.inline_steps),
-            "llm_calls": list(self.llm_calls),
+            "inline_steps": list(steps),
+            "llm_calls": list(calls),
             "prompt_budget_events": list(self.prompt_budget_events),
             "trace_path": self.trace_path,
         }
@@ -287,6 +302,11 @@ def finalize_turn_trace(
 ) -> TurnTrace:
     trace.finish()
     try:
+        tracing = load_config().get("tracing")
+        trace.retain_text = isinstance(tracing, dict) and tracing.get("retain_text") is True
+    except (OSError, TypeError, ValueError):
+        trace.retain_text = False
+    try:
         _persist_trace(trace, db_path=db_path, vault=vault)
     except Exception as exc:
         # Diagnostics must never fail the turn they describe. This runs in
@@ -446,15 +466,15 @@ def _persist_trace(trace: TurnTrace, db_path: Path | None = None, vault: Path | 
                 trace.created_at,
                 trace.finished_at,
                 trace.elapsed_ms,
-                trace.user_text,
+                payload["user_text"],
                 trace.turn_classification,
                 int(trace.fast_path_used),
                 int(trace.retrieval_used),
                 int(trace.retrieval_record_count),
                 int(trace.graph_expanded_count),
                 int(trace.jobs_queued),
-                json.dumps(trace.inline_steps),
-                json.dumps(trace.llm_calls),
+                json.dumps(payload["inline_steps"]),
+                json.dumps(payload["llm_calls"]),
                 trace.trace_path,
             ),
         )

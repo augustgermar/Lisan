@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ..paths import repo_root
+from ..tools.context_budget import DEFAULT_PROVIDER_INPUT_CHARS
 from ..tools.structured import extract_json
 from ..tools.tracing import progress_listener_active, record_codex_progress
 from .base import LLMResponse, ProviderClient, ProviderError
@@ -103,6 +104,11 @@ class CodexClient(ProviderClient):
             )
             full_prompt = prompt + schema_instruction
 
+        # Preflight the FINAL serialized input (wrappers, retrieved context and
+        # any schema instruction included) before anything is launched. Never
+        # truncate instructions: an oversize input is refused whole.
+        _check_input_size(full_prompt, self.config)
+
         output_path: Path | None = None
         scratch: Path | None = None
         if working_directory is None and agent in FORCED_ISOLATED_AGENTS:
@@ -137,6 +143,9 @@ class CodexClient(ProviderClient):
             with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as output_file:
                 output_path = Path(output_file.name)
             args.extend(["--output-last-message", str(output_path)])
+            # JSONL stdout is the only trusted channel for classifying a
+            # failed run (see _trusted_model_refusal); stderr echoes the prompt.
+            args.append("--json")
             args.append("-")
 
             def run(run_args: list[str]) -> subprocess.CompletedProcess:
@@ -161,13 +170,18 @@ class CodexClient(ProviderClient):
                         )
                     return _run_batch(run_args, prompt=full_prompt, env=env, timeout=timeout, on_start=on_start)
                 except subprocess.TimeoutExpired as exc:
-                    raise ProviderError(_timeout_message(exc.timeout)) from exc
-                except OSError as exc:
+                    raise ExecutorFailure("exec_timeout", message=_timeout_message(exc.timeout)) from None
+                except (FileNotFoundError, PermissionError):
                     # A missing/unlaunchable binary must surface as ProviderError so
                     # callers deliver an honest failure message instead of silence
                     # (raw FileNotFoundError bypasses the provider-failure path).
-                    raise ProviderError(f"coding agent binary {binary!r} could not be launched: {exc}") from exc
+                    # The OS error text is dropped: the process never started.
+                    raise ExecutorFailure(
+                        "binary_unlaunchable",
+                        message="coding agent binary could not be launched",
+                    ) from None
 
+            reran = False
             proc = run(args)
             if proc.returncode == 0 and approval_fn is not None:
                 blocked = _extract_blocked_mcp_tools(proc.stdout or "", proc.stderr or "")
@@ -181,16 +195,19 @@ class CodexClient(ProviderClient):
                     )
                     if approval_fn("mcp_tool_approval", {"task": description}):
                         retry_args = args[:-1] + _mcp_approval_override_args(blocked) + [args[-1]]
+                        reran = True
                         proc = run(retry_args)
             if proc.returncode != 0:
-                raise ProviderError(
-                    "coding agent exec failed with exit code "
-                    f"{proc.returncode}: {proc.stderr.strip() or proc.stdout.strip()}"
-                )
+                # No byte of stderr/stdout leaves this function: it can hold the
+                # echoed prompt (retrieved vault context). Only an allowlisted
+                # code with a fixed explanation is raised.
+                if not reran and _trusted_model_refusal(proc.returncode, proc.stdout or ""):
+                    raise ExecutorFailure("model_unavailable") from None
+                raise ExecutorFailure("exec_failed_unknown") from None
 
             text = output_path.read_text(encoding="utf-8").strip()
             if not text:
-                text = proc.stdout.strip()
+                text = _final_message_from_events(proc.stdout or "")
             if schema:
                 parsed = extract_json(text)
                 if not isinstance(parsed, dict):
@@ -211,6 +228,168 @@ class CodexClient(ProviderClient):
                 output_path.unlink(missing_ok=True)
             if scratch is not None:
                 shutil.rmtree(scratch, ignore_errors=True)
+
+
+class ExecutorFailure(ProviderError):
+    """A failed executor run, described only by an allowlisted code.
+
+    ``message`` is a fixed explanation from EXECUTOR_FAILURES (or a caller's
+    fixed template); no CLI output, prompt or exception text is ever carried.
+    ``pre_effect`` is True only when execution provably never started.
+    Nothing here is retryable: ``non_retryable`` is always True, and
+    ``hold`` marks an unknown effect that must be surfaced, never replayed."""
+
+    non_retryable = True
+
+    def __init__(self, code: str, *, message: str | None = None, **counts: int) -> None:
+        text, pre_effect = EXECUTOR_FAILURES.get(code, EXECUTOR_FAILURES["executor_error"])
+        if code not in EXECUTOR_FAILURES:
+            code = "executor_error"
+        super().__init__(f"[{code}] {message or text}")
+        self.code = code
+        self.pre_effect = bool(pre_effect)
+        self.hold = not self.pre_effect
+        self.counts = counts
+
+
+# code -> (fixed explanation, execution provably never started)
+EXECUTOR_FAILURES: dict[str, tuple[str, bool]] = {
+    "model_unavailable": (
+        "The coding agent refused the requested model before it started any work. "
+        "Nothing was executed and it will not be retried automatically. Check the model setting.",
+        True,
+    ),
+    "prompt_too_large": (
+        "The task input is larger than the executor limit. Nothing was sent or executed. "
+        "Shorten the task or its context; nothing was truncated.",
+        True,
+    ),
+    "authority_refused": (
+        "Your standing rules (intent.md) forbid this task. Nothing was executed.",
+        True,
+    ),
+    "binary_unlaunchable": (
+        "The coding agent could not be launched. Nothing was run.",
+        True,
+    ),
+    "exec_timeout": (
+        "The coding agent timed out and was killed. It may have partly run; check before re-running.",
+        False,
+    ),
+    "exec_failed_unknown": (
+        "The coding agent exited with an error and I cannot prove that nothing ran, so the "
+        "outcome is unknown. I will not retry it automatically; please check the result.",
+        False,
+    ),
+    "executor_error": (
+        "The executor failed in an unexpected way and I cannot prove that nothing ran, so the "
+        "outcome is unknown. I will not retry it automatically; please check the result.",
+        False,
+    ),
+}
+
+def _model_error(message: object) -> bool:
+    """Only a provider error envelope, never a phrase copied into free text."""
+    if not isinstance(message, str):
+        return False
+    raw = re.sub(r"^unexpected status (?:400 Bad Request|404 Not Found):\s*", "", message)
+    try:
+        envelope = json.loads(raw)
+    except ValueError:
+        return False
+    error = envelope.get("error") if isinstance(envelope, dict) else None
+    return isinstance(error, dict) and error.get("code") == "model_not_found"
+
+
+def _trusted_model_refusal(returncode: int, stdout: str) -> bool:
+    """True only for a structured model refusal with proof that nothing ran.
+
+    The trusted channel is the CLI's own JSONL event stream on stdout. Stderr is
+    never consulted (it echoes the prompt, so any text there can be copied or
+    spoofed). Every line must be a JSON object; every failure event must be a
+    model refusal; no execution event may appear. Anything else is unproven."""
+    if not returncode or not stdout.strip():
+        return False
+    events = []
+    for raw in stdout.splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            event = json.loads(raw)
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(event, dict):
+            return False
+        kind = event.get("type")
+        events.append(kind)
+        if kind in ("thread.started", "turn.started"):
+            continue
+        if kind == "error":
+            message = event.get("message")
+        elif kind == "turn.failed":
+            error = event.get("error")
+            message = error.get("message") if isinstance(error, dict) else None
+        else:
+            return False
+        if not _model_error(message):
+            return False
+    return events in (["thread.started", "turn.started", "error", "turn.failed"],
+                      ["thread.started", "turn.started", "turn.failed"])
+
+
+def _final_message_from_events(stdout: str) -> str:
+    """Fallback reply text. With --json, stdout is JSONL: take the last agent
+    message; if stdout is not an event stream, keep the old behaviour."""
+    messages: list[str] = []
+    structured = False
+    for raw in stdout.splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            event = json.loads(raw)
+        except (TypeError, ValueError):
+            if structured:
+                raise ExecutorFailure("exec_failed_unknown") from None
+            return stdout.strip()
+        if isinstance(event, dict) and event.get("type"):
+            structured = True
+            if event["type"] == "turn.failed":
+                raise ExecutorFailure("exec_failed_unknown")
+        item = event.get("item") if isinstance(event, dict) else None
+        if isinstance(item, dict) and item.get("type") == "agent_message" and event.get("type") == "item.completed":
+            messages.append(str(item.get("text") or ""))
+    if structured and not messages:
+        raise ExecutorFailure("exec_failed_unknown")
+    return messages[-1].strip() if messages else stdout.strip()
+
+
+def _check_input_size(full_prompt: str, config: dict[str, Any]) -> None:
+    """Refuse an oversize executor input before any subprocess exists.
+
+    Units: ``max_input_chars`` counts Python str characters (Unicode code
+    points), the unit of the observed codex ceiling; ``max_input_bytes`` is an
+    optional separate UTF-8 byte limit, unset by default because the real
+    byte limit is unverified. Both counts are reported on the exception."""
+    codex_cfg = (config.get("providers") or {}).get("codex") or {}
+    ctx = config.get("context") or {}
+
+    def _limit(value: Any) -> int | None:
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            return None
+        return number if number > 0 else None
+
+    max_chars = _limit(codex_cfg.get("max_input_chars")) or _limit(ctx.get("provider_input_chars")) or DEFAULT_PROVIDER_INPUT_CHARS
+    max_bytes = _limit(codex_cfg.get("max_input_bytes"))
+    chars = len(full_prompt)
+    nbytes = len(full_prompt.encode("utf-8", "surrogatepass"))
+    if chars > max_chars or (max_bytes is not None and nbytes > max_bytes):
+        raise ExecutorFailure(
+            "prompt_too_large", chars=chars, bytes=nbytes, limit_chars=max_chars, limit_bytes=max_bytes or 0,
+        )
 
 
 # One hung coding-agent run must not block a chat turn, a plan step, or the
@@ -711,10 +890,9 @@ def _codex_json_payload(event: dict[str, Any]) -> dict[str, Any] | None:
         usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
         return {"type": "turn", "phase": "completed", "usage": {k: v for k, v in usage.items() if isinstance(v, int)}}
     if event_type == "turn.failed":
-        error = event.get("error") if isinstance(event.get("error"), dict) else {}
-        return {"type": "turn", "phase": "failed", "message": _clean_text(str(error.get("message") or ""), 1000)}
+        return {"type": "turn", "phase": "failed", "message": "Execution failed"}
     if event_type == "error":
-        return {"type": "error", "message": _clean_text(str(event.get("message") or ""), 1000)}
+        return {"type": "error", "message": "Execution failed"}
     if not phase or not item_type:
         return None
 
@@ -760,7 +938,7 @@ def _codex_json_payload(event: dict[str, Any]) -> dict[str, Any] | None:
             "phase": phase,
             "name": ".".join(str(part) for part in (item.get("server"), item.get("tool")) if part),
             "status": str(item.get("status") or ""),
-            "error": _clean_text(str(error.get("message") or ""), 500),
+            "error": "Tool failed" if error else "",
         } if phase != "updated" else None
     if item_type == "web_search":
         query = _clean_text(str(item.get("query") or ""), 300)
@@ -773,7 +951,7 @@ def _codex_json_payload(event: dict[str, Any]) -> dict[str, Any] | None:
         ]
         return {"type": "todo", "phase": phase, "items": items}
     if item_type == "error":
-        return {"type": "error", "message": _clean_text(str(item.get("message") or ""), 1000)}
+        return {"type": "error", "message": "Execution failed"}
     if phase == "started":
         return {"type": "other", "item_type": item_type}
     return None

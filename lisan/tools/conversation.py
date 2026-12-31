@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from ..paths import vault_root
+from .context_budget import RetrievalPacket, RollingHistory
 from .freshness import file_line
 from .log import log_error
 from .narrative_state import conversation_history
@@ -45,6 +46,7 @@ def run_conversation_turn(
     approval_fn: Callable[[str, dict[str, Any]], bool] | None = None,
     queue_capture: bool = True,
     capture_text: str | None = None,
+    unattended: bool = False,
 ) -> dict[str, Any]:
     """One conversational turn: transcript in, one agent call, transcript out,
     capture observed in the background.
@@ -79,11 +81,7 @@ def run_conversation_turn(
     context = _retrieval_context(vault=vault, text=text, conversation_id=conversation_id, db_path=db_path)
     profile = _owner_profile(vault)
     self_story = _self_story_context(vault, text)
-    if self_story:
-        context = f"{context}\n\n{self_story}" if context else self_story
     active_focus = _active_ingestion_context(vault)
-    if active_focus:
-        context = f"{context}\n\n{active_focus}" if context else active_focus
 
     # Session open is the drive system's single delivery seam (v1 action
     # budget): a fresh conversation may carry at most one question-phrased
@@ -147,6 +145,8 @@ def run_conversation_turn(
             capabilities=cached_capability_index(),
             owner_profile=profile or None,
             retrieved_context=context or None,
+            self_story=self_story or None,
+            recent_ingestion=active_focus or None,
             ground_truth=ground_truth,
             interpretation_protocol=interpretation_directive,
             unresolved_thread=unresolved_thread,
@@ -156,12 +156,23 @@ def run_conversation_turn(
             db_path=db_path,
             conversation_id=conversation_id,
             approval_fn=approval_fn,
+            unattended=unattended,
         )
 
     out = _call_agent()
+    if unattended and (out.get("error") or not str(out.get("response") or "").strip()):
+        # An interactive retry or fallback is not a completed job. The
+        # first attempt may already have called tools. Leave the user-side
+        # prompt in the transcript, but append no invented answer.
+        return {
+            "response": "",
+            "error": out.get("error"),
+            "tool_calls": list(getattr(agent, "last_tool_calls", []) or []),
+        }
     if interpretation_directive is not None:
         out = _enforce_interpretation_protocol(
             out, _call_agent, text=text, vault=vault, db_path=db_path,
+            allow_regeneration=not unattended,
         )
     response = str(out.get("response") or "").strip()
     tool_calls = list(getattr(agent, "last_tool_calls", []) or [])
@@ -340,32 +351,27 @@ def _rolling_history(vault: Path, conversation_id: str | None) -> str:
     for turn in turns:
         speaker = str(turn.get("speaker") or "").strip() or "USER"
         lines.append(f"{speaker}: {turn.get('text', '')}")
-    history = "\n".join(lines)
-    if len(history) > _HISTORY_CHARS:
-        history = history[-_HISTORY_CHARS:]
-        cut = history.find("\n")
-        if cut > 0:
-            history = history[cut + 1:]
-    return history
+    while lines and sum(map(len, lines)) + len(lines) - 1 > _HISTORY_CHARS:
+        lines.pop(0)
+    return RollingHistory(lines)
 
 
-def _retrieval_context(*, vault: Path, text: str, conversation_id: str | None, db_path: Path | None) -> str:
+def _retrieval_context(
+    *, vault: Path, text: str, conversation_id: str | None, db_path: Path | None,
+) -> str | RetrievalPacket:
     try:
+        from ..config import load_config
+        from .context_budget import budget_from_config
         from .retrieval import assemble_context
 
         record_inline_step("conversation.retrieval")
-        # lean=True suppresses diagnostics and default-value noise at the
-        # rendering layer itself (see _format_item_detail) — this caller
-        # used to regex-strip the rendered text, which silently broke the
-        # moment the format changed.
-        context = assemble_context(text, vault=vault, conversation_id=conversation_id, db_path=db_path, lean=True)
-        from ..config import load_config
-        from .context_budget import bound_final_context, budget_from_config
+        # Retain complete ranked records until the provider boundary. That
+        # boundary applies both caps even when the provider window is wider.
         budget = budget_from_config(load_config())["final_context_chars"]
-        bounded, accounting = bound_final_context(context, budget_chars=budget)
-        if accounting["omitted"]:
-            log_error(vault, "conversation.context_budget", ValueError(json.dumps(accounting)))
-        return bounded
+        return assemble_context(
+            text, vault=vault, conversation_id=conversation_id, db_path=db_path,
+            lean=True, budget_chars=budget,
+        )
     except Exception as exc:
         log_error(vault, "conversation.retrieval", exc)
         return ""
@@ -417,6 +423,7 @@ def _enforce_interpretation_protocol(
     text: str,
     vault: Path,
     db_path: Path | None,
+    allow_regeneration: bool = True,
 ) -> dict[str, Any]:
     """Deterministic IIP enforcement (never an LLM judging an LLM): validate
     the structured hypothesis space, regenerate with the validator's
@@ -439,7 +446,7 @@ def _enforce_interpretation_protocol(
         if not cfg.get("validator_enabled", True):
             event["validated"] = "disabled"
             return out
-        max_regens = int(cfg.get("max_regenerations", 1))
+        max_regens = int(cfg.get("max_regenerations", 1)) if allow_regeneration else 0
         complaints = validate_interpretation(out, db_path=db_path)
         event["first_pass_complaints"] = list(complaints)
         regens = 0

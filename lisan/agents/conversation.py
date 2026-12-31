@@ -42,6 +42,7 @@ class ConversationAgent(PromptAgent):
         schema: dict[str, Any] | None = None,
         provider_error_mode: str = "fallback",
         approval_fn: Callable[[str, dict[str, Any]], bool] | None = None,
+        unattended: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
         self.last_tool_calls = []
@@ -83,8 +84,14 @@ class ConversationAgent(PromptAgent):
             provider_error_mode=provider_error_mode,
             **kwargs,
         )
+        if unattended and result.outcome_error:
+            self.last_tool_calls = result.tool_calls or []
+            return {"response": "", "error": result.outcome_error}
         unavailable_tools = self._registered_unavailable_tools(result, tools)
         if unavailable_tools:
+            if unattended:
+                self.last_tool_calls = result.tool_calls or []
+                return {"response": "", "error": "unconfirmed_tool_claim"}
             instruction = (
                 "INTERNAL TOOL-RECOVERY INSTRUCTION: Your previous response claimed that "
                 + ", ".join(unavailable_tools)
@@ -115,6 +122,9 @@ class ConversationAgent(PromptAgent):
             )
         unconfirmed_actions = self._unconfirmed_action_claims(result, tools)
         if unconfirmed_actions:
+            if unattended:
+                self.last_tool_calls = result.tool_calls or []
+                return {"response": "", "error": "unconfirmed_action_claim"}
             instruction = (
                 "INTERNAL TOOL-RECOVERY INSTRUCTION: Your previous response claimed you had "
                 "already completed an action (" + ", ".join(unconfirmed_actions) + ") but no "
@@ -151,6 +161,9 @@ class ConversationAgent(PromptAgent):
             not any(call.get("tool") == "checkin" for call in (result.tool_calls or []))
             and self._claims_checkin_unavailable(result)
         ):
+            if unattended:
+                self.last_tool_calls = result.tool_calls or []
+                return {"response": "", "error": "unconfirmed_checkin_claim"}
             checkin_tool = next((tool for tool in tools if tool.get("name") == "checkin"), None)
             checkin_handler = tool_handlers.get("checkin")
             if checkin_tool is not None and checkin_handler is not None:
@@ -213,6 +226,7 @@ class ConversationAgent(PromptAgent):
         from .base import invoke_tool
 
         memo: dict[str, Any] = self.__dict__.setdefault("_turn_tool_memo", {})
+        uncertain: set[str] = self.__dict__.setdefault("_uncertain_calls", set())
         wrapped: dict[str, Callable[..., Any]] = {}
         for name, handler in handlers.items():
             if name in self.READ_ONLY_TOOLS:
@@ -221,13 +235,19 @@ class ConversationAgent(PromptAgent):
 
             def _call(*, _name=name, _handler=handler, **args: Any) -> Any:
                 key = _name + "\x00" + json.dumps(args, sort_keys=True, ensure_ascii=True, default=str)
+                if key in uncertain:
+                    return "Error: earlier attempt has unknown effects. Reconcile before retrying."
                 if key in memo:
                     return (
                         "(Already executed earlier in this turn with identical arguments; "
                         "not run again. Original result follows.)\n" + str(memo[key])
                     )
+                # An exception may follow the effect. Leave this key fenced
+                # across regenerations for the remainder of this turn.
+                uncertain.add(key)
                 result = invoke_tool(_handler, args, tool_name=_name)
                 memo[key] = result
+                uncertain.remove(key)
                 return result
 
             wrapped[name] = _call
