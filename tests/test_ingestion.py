@@ -11,6 +11,7 @@ from unittest.mock import patch
 from lisan.cli import main
 from lisan.frontmatter import load_markdown
 from lisan.paths import ensure_repo_layout, vault_root
+from lisan.tools import ingest
 from lisan.tools.ingest import audit_ingestion, list_manifest, scan_path, show_artifact
 from lisan.tools.ingest_batches import get_batch, quarantine_batch, summarize_batch
 from lisan.tools.jobs import list_jobs, run_jobs_worker
@@ -29,6 +30,33 @@ class IngestionTests(unittest.TestCase):
         self.embeddings_path = self.root / "embeddings.bin"
         self.src = self.root / "source"
         self.src.mkdir()
+
+        # A generated ancestor (or a runner's workspace name) can contain
+        # a sensitivity keyword. Preserve the actual relative path, preview
+        # and classifier while giving these fixtures a stable logical root.
+        classify = ingest._classify_sensitivity
+
+        def classify_fixture(path, source_type, preview_path=None):
+            resolved = Path(path).resolve()
+            if resolved.is_relative_to(self.root.resolve()):
+                path = resolved.relative_to(self.root.resolve())
+            return classify(path, source_type, preview_path=preview_path)
+
+        classifier = patch.object(ingest, "_classify_sensitivity", classify_fixture)
+        classifier.start()
+        self.addCleanup(classifier.stop)
+
+    def test_sensitive_fixture_names_still_excluded(self):
+        cases = {"tax-return/note.md": "high", "passwords.md": "sealed", "clientSecret.md": "sealed",
+                 "tax2026.md": "high", "medicalRecords.md": "restricted"}
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                file = self.src / name
+                file.parent.mkdir(exist_ok=True)
+                file.write_text("Ordinary content.", encoding="utf-8")
+                plan = scan_path(file, vault=self.vault, db_path=self.db_path, dry_run=True)
+                self.assertEqual(plan["summary"]["would_skip"], 1)
+                self.assertEqual(plan["files"][0]["sensitivity"], expected)
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
