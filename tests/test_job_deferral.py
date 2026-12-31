@@ -321,6 +321,7 @@ class TierBlockedJobsDeferTests(unittest.TestCase):
 
     def _seed_payload(self, job_id: str, **extra) -> None:
         import json
+
         from lisan.tools.jobs import _connect
         conn = _connect(self.db_path)
         row = conn.execute("SELECT payload_json FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -360,7 +361,6 @@ class TierBlockedJobsDeferTests(unittest.TestCase):
 
     def test_budget_waiting_does_not_spend_the_tier_allowance(self) -> None:
         """Symmetry: seven budget deferrals leave the tier wait's allowance intact."""
-        from lisan.tools.jobs import DEFERRAL_COUNT_KEY
         entity = self.vault / "entity.md"
         entity.write_text("x", encoding="utf-8")
         job_id = self._enrichment_job(entity)
