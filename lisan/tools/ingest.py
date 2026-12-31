@@ -1669,6 +1669,24 @@ def _classify_source_type(path: Path) -> tuple[str, bool]:
     return "other", False
 
 
+
+def _keyword_hit(text: str, keywords: set[str]) -> bool:
+    """Whole-token keyword match. Substring matching made ingestion
+    intermittent: a temp dir like tmpqtax2345 contains "tax" (financial,
+    high sensitivity, skipped by default) while tmpqtu72345 does not, and
+    content words like "syntax" likewise. Tokens split on non-alphanumerics,
+    so tax-return / tax_return still hit; multi-word keywords match as
+    consecutive tokens."""
+    tokens = re.findall(r"[a-z0-9]+", text.lower())
+    token_set = set(tokens)
+    for keyword in keywords:
+        parts = re.findall(r"[a-z0-9]+", keyword.lower())
+        if len(parts) == 1 and parts[0] in token_set:
+            return True
+        if len(parts) > 1 and any(tokens[i:i+len(parts)] == parts for i in range(len(tokens)-len(parts)+1)):
+            return True
+    return False
+
 def _classify_sensitivity(path: Path | str, source_type: str, preview_path: Path | None = None) -> str:
     text = f"{path} {source_type}".lower()
     if preview_path and preview_path.exists() and preview_path.is_file():
@@ -1677,15 +1695,15 @@ def _classify_sensitivity(path: Path | str, source_type: str, preview_path: Path
             text += " " + preview.lower()
         except Exception:
             pass
-    if any(keyword in text for keyword in SECRET_KEYWORDS):
+    if _keyword_hit(text, SECRET_KEYWORDS):
         return "sealed"
-    if any(keyword in text for keyword in FINANCIAL_KEYWORDS):
+    if _keyword_hit(text, FINANCIAL_KEYWORDS):
         return "high"
-    if any(keyword in text for keyword in LEGAL_KEYWORDS):
+    if _keyword_hit(text, LEGAL_KEYWORDS):
         return "restricted"
-    if any(keyword in text for keyword in HEALTH_KEYWORDS):
+    if _keyword_hit(text, HEALTH_KEYWORDS):
         return "restricted"
-    if any(keyword in text for keyword in WORK_KEYWORDS):
+    if _keyword_hit(text, WORK_KEYWORDS):
         return "high"
     if source_type in {"markdown", "text"}:
         return "medium"
@@ -1700,7 +1718,7 @@ def _classify_compartments(path: str, text: str) -> list[str]:
         "health": HEALTH_KEYWORDS,
         "financial": FINANCIAL_KEYWORDS,
     }.items():
-        if any(keyword in lowered for keyword in keywords):
+        if _keyword_hit(lowered, keywords):
             compartments.append(compartment)
     return compartments
 
@@ -1721,11 +1739,11 @@ def _reliability_for_sensitivity(sensitivity: str) -> str:
 
 def _infer_arena(path: str, file_name: str, text: str) -> str:
     lowered = f"{path} {file_name} {text}".lower()
-    if any(keyword in lowered for keyword in WORK_KEYWORDS):
+    if _keyword_hit(lowered, WORK_KEYWORDS):
         return "work"
-    if any(keyword in lowered for keyword in FINANCIAL_KEYWORDS):
+    if _keyword_hit(lowered, FINANCIAL_KEYWORDS):
         return "financial"
-    if any(keyword in lowered for keyword in LEGAL_KEYWORDS):
+    if _keyword_hit(lowered, LEGAL_KEYWORDS):
         return "status"
     return "cross_arena"
 

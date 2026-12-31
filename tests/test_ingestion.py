@@ -310,6 +310,24 @@ class IngestionTests(unittest.TestCase):
         self.assertNotIn("note.md", context)
         self.assertNotIn(batch_id, context)
 
+    def test_sensitivity_keyword_substring_in_path_does_not_skip(self) -> None:
+        # Regression: tmpqtax2345 contains "tax" as substring; whole-token
+        # matching must not classify an ordinary note high-sensitivity.
+        src = self.root / "tmpqtax2345"
+        src.mkdir()
+        (src / "pending.md").write_text("# Pending\n\nSyntax notes.\n", encoding="utf-8")
+        plan = scan_path(src, vault=self.vault, db_path=self.db_path, dry_run=True)
+        self.assertEqual(plan["summary"]["would_skip"], 0)
+        self.assertNotEqual(plan["files"][0]["sensitivity"], "high")
+
+    def test_sensitivity_real_tax_path_still_high(self) -> None:
+        src = self.root / "tax-return"
+        src.mkdir()
+        (src / "pending.md").write_text("# Pending\n\nOrdinary note.\n", encoding="utf-8")
+        plan = scan_path(src, vault=self.vault, db_path=self.db_path, dry_run=True)
+        self.assertEqual(plan["files"][0]["sensitivity"], "high")
+        self.assertEqual(plan["summary"]["would_skip"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
