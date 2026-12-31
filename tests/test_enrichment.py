@@ -8,7 +8,7 @@ from lisan.paths import ensure_repo_layout, vault_root
 from lisan.providers.embeddings import IndexEmbedding, QueryEmbedding
 from lisan.tools.enrichment import EnrichmentResolution, _append_source_log, resolve_owner_clarification, seek
 from lisan.tools.rebuild_index import rebuild_index
-from lisan.tools.record_factory import new_entity
+from lisan.tools.record_factory import new_entity, new_episode
 from lisan.tools.research import SourceFinding
 from lisan.tools.transcript_lane import search_transcripts
 
@@ -184,12 +184,7 @@ def test_vault_is_the_fallback_after_transcripts():
         current = vault / "transcripts" / "current.md"
         current.parent.mkdir(parents=True, exist_ok=True)
         current.write_text("## Conversation — 10:00 [chat]\n\nUSER: unrelated note.\n", encoding="utf-8")
-        episode = vault / "episodes" / "2026-08-10-ruth.md"
-        write_markdown(
-            episode,
-            {"id": "episode.ruth", "type": "episode", "created": "2026-08-10", "updated": "2026-08-10", "summary": "Ruth Varga relationship"},
-            "Ruth Varga is Dana's mother.\n",
-        )
+        new_episode(vault, "Ruth Varga relationship", summary="Ruth Varga is Dana's mother.")
         db = root / "lisan.sqlite"
         rebuild_index(vault, db_path=db, embeddings_file=root / "embeddings.bin")
         result = seek(

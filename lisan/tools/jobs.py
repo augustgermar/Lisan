@@ -737,6 +737,7 @@ class JobDeferred(RuntimeError):
         reason: str,
         retry_after_seconds: int = DEFAULT_DEFER_SECONDS,
         max_deferrals: int | None = None,
+        condition: str | None = None,
     ) -> None:
         super().__init__(reason)
         self.reason = reason
@@ -745,6 +746,11 @@ class JobDeferred(RuntimeError):
         # human decision (the owner raising the action tier) needs a longer
         # leash than one waiting on a sibling job to finish.
         self.max_deferrals = max_deferrals
+        # Which waited-on condition this is. Each named condition counts its
+        # own deferrals against its own bound; None uses the shared counter.
+        # Without this, waiting hours on one condition (the action tier)
+        # spends the allowance of an unrelated one (the daily budget).
+        self.condition = condition
 
 
 # Work blocked by the action tier is waiting on the owner, not on a sibling
@@ -763,12 +769,34 @@ def _tier_blocked(reason: str) -> JobDeferred:
     )
 
 
+def _enrichment_budget_deferral(reason: str, reset_at: str | None = None) -> JobDeferred:
+    """Preserve the decision's local calendar boundary across DST and midnight."""
+    from math import ceil
+
+    from .enrichment import _quota_now, next_quota_reset
+
+    try:
+        reset = datetime.fromisoformat(str(reset_at))
+    except ValueError:
+        reset = None
+    if reset is None or reset.tzinfo is None:
+        reset = next_quota_reset(_quota_now())
+    wait = max(1, ceil((reset.astimezone(UTC) - _now()).total_seconds()))
+    return JobDeferred(
+        f"enrichment budget exhausted: {reason}",
+        retry_after_seconds=wait,
+        max_deferrals=7,
+        condition="budget",
+    )
+
+
 def defer_job(
     job_id: str,
     reason: str,
     *,
     retry_after_seconds: int = DEFAULT_DEFER_SECONDS,
     max_deferrals: int = MAX_DEFERRALS,
+    condition: str | None = None,
     db_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Reschedule a job that asked to wait, refunding the claimed attempt.
@@ -786,12 +814,13 @@ def defer_job(
         payload = _json_loads(row["payload_json"]) or {}
         if not isinstance(payload, dict):
             payload = {}
-        deferrals = int(payload.get(DEFERRAL_COUNT_KEY) or 0) + 1
+        count_key = f"{DEFERRAL_COUNT_KEY}:{condition}" if condition else DEFERRAL_COUNT_KEY
+        deferrals = int(payload.get(count_key) or 0) + 1
         if deferrals > max_deferrals:
             exhausted = True
         else:
             exhausted = False
-            payload[DEFERRAL_COUNT_KEY] = deferrals
+            payload[count_key] = deferrals
             # Refund the attempt spent on claiming: a deferral is not a try.
             attempts = max(0, int(row["attempts"] or 0) - 1)
             conn.execute(
@@ -1466,6 +1495,15 @@ def _job_enrichment_seek(job: dict[str, Any], payload: dict[str, Any], job_type:
     )
     if result.get("status") == "blocked":
         raise _tier_blocked(str(result.get("reason") or "enrichment action tier is not enabled"))
+    if result.get("status") == "budget_exhausted":
+        # Not a result: the work did not happen. Wait for the cap to reset.
+        raise _enrichment_budget_deferral(
+            str(result.get("reason") or "daily enrichment cap reached"), result.get("reset_at"),
+        )
+    if result.get("status") == "failed":
+        # entity_path_missing and kin: raise so the worker records a failure
+        # (retry, then terminal escalation) instead of a success.
+        raise RuntimeError(f"enrichment.seek failed: {result.get('reason') or 'unknown'}")
     if result.get("status") == "pending":
         from .jobs import enqueue_job as _enqueue_job
 
@@ -1932,6 +1970,7 @@ def run_jobs_worker(
                 deferred.reason,
                 retry_after_seconds=deferred.retry_after_seconds,
                 max_deferrals=deferred.max_deferrals if deferred.max_deferrals is not None else MAX_DEFERRALS,
+                condition=deferred.condition,
                 db_path=db_path,
             )
             processed.append(updated or job)

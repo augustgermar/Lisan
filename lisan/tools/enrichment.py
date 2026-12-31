@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,16 @@ MAX_INFERENCE_CONFIDENCE = 0.6
 _AUDIT_REL = "reports/enrichment-audit.jsonl"
 
 
+def _quota_now() -> datetime:
+    return datetime.now().astimezone()
+
+
+def next_quota_reset(decision: datetime) -> datetime:
+    """Use system zone rules at the next midnight, then wait one minute."""
+    midnight = datetime.combine(decision.date() + timedelta(days=1), time.min)
+    return midnight.astimezone(UTC) + timedelta(minutes=1)
+
+
 def _record_attempt(
     vault: Path,
     *,
@@ -28,6 +39,7 @@ def _record_attempt(
     stop_ring: str,
     source_uri: str = "",
     error: str = "",
+    day: str | None = None,
 ) -> None:
     """Append a bounded, durable outcome record without copying source text.
 
@@ -39,7 +51,7 @@ def _record_attempt(
     path = vault / _AUDIT_REL
     path.parent.mkdir(parents=True, exist_ok=True)
     row = {
-        "date": today_iso(),
+        "date": day or today_iso(),
         "loop_id": loop_id,
         "deficit_id": deficit_id,
         "entity_path": str(entity_path),
@@ -54,7 +66,8 @@ def _record_attempt(
         handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
 
 
-def _attempts_today(vault: Path) -> int:
+def _attempts_today(vault: Path, day: str | None = None) -> int:
+    day = day or today_iso()
     path = vault / _AUDIT_REL
     if not path.exists():
         return 0
@@ -64,12 +77,10 @@ def _attempts_today(vault: Path) -> int:
             row = json.loads(line)
         except (json.JSONDecodeError, TypeError):
             continue
-        if str(row.get("terminal_outcome") or "") == "blocked_by_policy":
-            # Denied by the action tier: the job defers and re-polls hourly,
-            # and a denial is not an attempt — counting it would burn the
-            # daily cap before the owner raises the tier.
+        # A policy or budget denial did not perform an attempt.
+        if str(row.get("terminal_outcome") or "") in {"blocked_by_policy", "budget_exhausted"}:
             continue
-        if str(row.get("date") or "")[:10] == today_iso():
+        if str(row.get("date") or "")[:10] == day:
             count += 1
     return count
 
@@ -127,15 +138,18 @@ def seek(
 
     enrichment_cfg = (config or {}).get("enrichment") or {}
     daily_cap = int(enrichment_cfg.get("daily_cap", 2))
-    if _attempts_today(vault) >= max(0, daily_cap):
+    decision = _quota_now()
+    day = decision.date().isoformat()
+    if _attempts_today(vault, day) >= max(0, daily_cap):
         _record_attempt(
             vault, loop_id=loop_id, deficit_id=deficit_id, entity_path=entity_path,
-            terminal_outcome="budget_exhausted", stop_ring="budget",
+            terminal_outcome="budget_exhausted", stop_ring="budget", day=day,
         )
         return {
             "status": "budget_exhausted",
             "reason": "daily enrichment cap reached",
             "daily_cap": daily_cap,
+            "reset_at": next_quota_reset(decision).isoformat(),
         }
 
     entity = load_markdown(entity_path)
