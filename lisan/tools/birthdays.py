@@ -206,7 +206,7 @@ def _existing_reminder(rule: str, message: str, db_path: Path | None) -> str | N
     try:
         rows = conn.execute(
             "SELECT id, payload_json FROM jobs "
-            "WHERE job_type = 'task.reminder' AND status IN ('queued','running') "
+            "WHERE job_type = 'task.reminder' AND status IN ('queued','running','held','pending_recurrence') "
             "AND recurrence = ?",
             (rule,),
         ).fetchall()

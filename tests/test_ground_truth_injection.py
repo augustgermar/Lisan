@@ -72,7 +72,10 @@ class GroundTruthInjectionTests(unittest.TestCase):
             job_id = enqueue_job(
                 "task.prompt", {"prompt": "one thing"}, max_attempts=1, db_path=self.db,
             )
-            mark_job_failed(job_id, "boom", retry=False, db_path=self.db)
+            from lisan.tools.jobs import claim_next_job
+
+            claim = claim_next_job("fixture", db_path=self.db)
+            mark_job_failed(job_id, "boom", retry=False, db_path=self.db, attempt_id=claim["attempt_id"])
         enqueue_job(
             "task.prompt", {"prompt": "one thing"},
             scheduled_for="2099-01-01T00:00:00Z", db_path=self.db,

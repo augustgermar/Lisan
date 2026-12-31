@@ -112,6 +112,32 @@ def run_cycle(
             handle.close()
 
 
+def _confirmation_is_current(conn: sqlite3.Connection, vault: Path, task: PolledTask) -> bool:
+    """Recheck the exact current approval. The index is a selection hint."""
+    row = conn.execute(
+        "SELECT record_path FROM confirmations WHERE id = ? AND task_id = ? "
+        "AND status = 'pending' AND resolution = 'approved'",
+        (task.confirmation_id, task.task_id),
+    ).fetchone()
+    if not row or not row[0]:
+        return False
+    try:
+        root = vault.resolve()
+        path = (root / str(row[0])).resolve()
+        if not path.is_relative_to(root):
+            return False
+        fm = load_markdown(path).frontmatter
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return (
+        fm.get("type") == "confirmation"
+        and fm.get("id") == task.confirmation_id
+        and fm.get("task_id") == task.task_id
+        and fm.get("status") == "pending"
+        and fm.get("resolution") == "approved"
+    )
+
+
 def _run_cycle_unlocked(
     vault: Path,
     db_path: Path | None = None,
@@ -224,6 +250,9 @@ def _run_cycle_unlocked(
                     log_cycle_event(
                         conn, "approval_overridden", f"{task.task_id}: approved but now denied by {verdict.rule}"
                     )
+                    continue
+                if not _confirmation_is_current(conn, vault, task):
+                    log_cycle_event(conn, "approval_changed", f"{task.task_id}: approval is no longer current")
                     continue
                 outcome = _execute_and_report(
                     conn, vault, task, intent, config,
