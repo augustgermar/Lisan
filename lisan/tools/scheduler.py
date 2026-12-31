@@ -500,9 +500,15 @@ def run_task_job(
             db_path=db_path,
             provider=provider,
             model=model,
+            raise_on_error=True,
         )
         summary = result_text if len(result_text) <= 2000 else result_text[:1997] + "..."
         delivered = _best_effort_deliver(deliver, _with_late_note(f"⏰ Scheduled codex task: {task}\n\n{summary}", payload), chat_id)
+        if not delivered:
+            raise OccurrenceFailure(
+                "delivery_uncertain", "executor completed, delivery unconfirmed",
+                result={"delivery_status": "uncertain", "delivered": None, "effects_status": "unknown"},
+            )
         return {"result": result_text, "delivered": delivered}
 
     raise ValueError(f"not a task job type: {job_type}")
@@ -521,8 +527,7 @@ def _best_effort_deliver(deliver: Callable[[str, int | None], Any], text: str, c
     failing (and re-running) the whole job. Prompt tasks preserve a separate
     durable generation/delivery outcome instead."""
     try:
-        deliver(text, chat_id)
-        return True
+        return deliver(text, chat_id) is not False
     except Exception:
         return False
 
