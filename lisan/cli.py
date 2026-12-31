@@ -821,7 +821,13 @@ def build_parser() -> argparse.ArgumentParser:
     jobs_retry = jobs_subparsers.add_parser("retry", help="Move a failed/retry_wait job back to queued")
     jobs_retry.add_argument("job_id")
     jobs_retry.add_argument("--db-path", type=Path, default=None)
-    jobs_cancel = jobs_subparsers.add_parser("cancel", help="Cancel a job")
+    resolve = jobs_subparsers.add_parser("resolve", help="Reconcile a held successor after checking the prior effect")
+    resolve.add_argument("job_id", help="Held successor ID, not the failed occurrence")
+    resolve.add_argument("--db-path", type=Path, default=None)
+    resolve.add_argument("--manual", choices=("confirmed", "no_effect"), required=True,
+                         help="Owner attestation after independent verification")
+    resolve.add_argument("--catch-up", action="store_true", help="Authorize at most one overdue future slot")
+    jobs_cancel = jobs_subparsers.add_parser("cancel", help="Cancel a job or the active tip of its series")
     jobs_cancel.add_argument("job_id")
     jobs_cancel.add_argument("--db-path", type=Path, default=None)
     jobs_audit = jobs_subparsers.add_parser("audit", help="Audit queue health and failure state")
@@ -2893,6 +2899,16 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             print(json.dumps(job, indent=2, default=str))
             return 0
+        if args.jobs_command == "resolve":
+            from .tools.job_recurrence import reconcile
+
+            try:
+                status = reconcile(args.job_id, db_path=args.db_path, manual=args.manual, catch_up=args.catch_up)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            print(status)
+            return 0 if status == "queued" else 1
         if args.jobs_command == "cancel":
             job = cancel_job(args.job_id, db_path=args.db_path)
             if job is None:

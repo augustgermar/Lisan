@@ -373,6 +373,7 @@ def _process_chat_turn(
     domain_override: str | None = None,
     db_path: Path | None = None,
     approval_fn=None,
+    unattended: bool = False,
 ) -> dict[str, Any]:
 
     advice_history = advice_history if advice_history is not None else []
@@ -438,11 +439,14 @@ def _process_chat_turn(
                 approval_fn=approval_fn,
                 queue_capture=not capture_suppressed,
                 capture_text=text,
+                unattended=unattended,
             ),
             agent_name=assistant_display_name(vault),
         )
         result["route"] = "conversation"
         result["response"] = turn_result.get("response") or ""
+        if turn_result.get("error"):
+            result["error"] = turn_result["error"]
         result["queued_jobs"] = turn_result.get("queued_jobs") or []
         result["tool_calls"] = turn_result.get("tool_calls") or []
         result["trace_summary"] = trace.summary()
@@ -455,6 +459,12 @@ def _process_chat_turn(
         result["error"] = error_message
         result["provider_failure"] = True
         result["provider_error_type"] = exc.__class__.__name__
+        if getattr(exc, "reason_code", None) == "prompt_budget_exceeded":
+            result["reason_code"] = exc.reason_code
+        if isinstance(getattr(exc, "tool_dispatched", None), bool):
+            result["tool_dispatched"] = exc.tool_dispatched
+        if isinstance(getattr(exc, "round_number", None), int):
+            result["round_number"] = exc.round_number
         return result
     except Exception as exc:
         log_error(vault, "chat.process_chat_turn", exc)

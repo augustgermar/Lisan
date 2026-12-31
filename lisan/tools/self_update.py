@@ -345,7 +345,7 @@ def ensure_self_update_job(*, db_path: Path | None = None, config: dict[str, Any
         ensure_jobs_table(conn)
         row = conn.execute(
             "SELECT id FROM jobs WHERE job_type = 'self_update.check' "
-            "AND status IN ('queued', 'running', 'retry_wait') LIMIT 1"
+            "AND status IN ('queued', 'running', 'retry_wait', 'pending_recurrence', 'held') LIMIT 1"
         ).fetchone()
         if row:
             return str(row[0])
@@ -360,7 +360,7 @@ def run_periodic_check(
 ) -> dict[str, Any]:
     """The ``self_update.check`` job body. Non-fatal by design: a network
     blip or a failed apply is reported, never raised — the recurrence field
-    requeues the next instance regardless (see jobs._requeue_recurring)."""
+    requeues the next instance regardless (see job_recurrence.record_successor)."""
     from ..config import load_config
     from ..paths import vault_root
 

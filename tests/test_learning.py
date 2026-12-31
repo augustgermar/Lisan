@@ -328,12 +328,13 @@ def test_status_reports_mode_counts_provenance_and_storage(env):
 # ── backfill from history ───────────────────────────────────────────────────
 
 def _history(env):
-    from lisan.tools.jobs import enqueue_job, mark_job_succeeded
+    from lisan.tools.jobs import claim_next_job, enqueue_job, mark_job_succeeded
 
     def observe(calls, conversation="telegram-1"):
         job_id = enqueue_job("capture.observe", {"text": "t", "response": "r", "tool_calls": calls,
                                                   "conversation_id": conversation}, db_path=env.db)
-        mark_job_succeeded(job_id, result={}, db_path=env.db)
+        claim = claim_next_job("fixture", db_path=env.db)
+        mark_job_succeeded(job_id, result={}, db_path=env.db, attempt_id=claim["attempt_id"])
         return job_id
 
     return observe(many(6)), observe(many(2)), observe(many(8), conversation="eval-x")

@@ -96,6 +96,7 @@ class AgentResult:
     response: LLMResponse | None = None
     data: Any | None = None
     tool_calls: list[dict[str, Any]] | None = None
+    outcome_error: str | None = None
 
 
 class SchemaParseError(RuntimeError):
@@ -219,6 +220,7 @@ class PromptAgent:
         last_response: LLMResponse | None = None
         rounds: list[dict[str, str]] = []
         budget = _tool_prompt_budget(self.config)
+        tool_dispatched = False
         for iteration in range(max_iterations):
             current_prompt = base_prompt + _render_tool_rounds(rounds, budget)
             # Second, provider-level guard: the round budget above elides old
@@ -234,7 +236,11 @@ class PromptAgent:
                 from ..tools.tracing import record_prompt_budget
                 record_prompt_budget(budget_accounting)
             except PromptBudgetError as exc:
-                raise ProviderError(f"prompt budget exceeded safely: {exc}") from exc
+                failure = ProviderError(f"prompt budget exceeded safely: {exc}")
+                failure.reason_code = "prompt_budget_exceeded"
+                failure.tool_dispatched = tool_dispatched
+                failure.round_number = iteration + 1
+                raise failure from exc
             try:
                 response = self.llm.complete(
                     current_prompt,
@@ -248,6 +254,8 @@ class PromptAgent:
                 from ..tools.log import log_error
                 log_error(self.vault, f"{self.name}.llm", exc)
                 if provider_error_mode == "raise":
+                    exc.round_number = iteration + 1
+                    exc.tool_dispatched = tool_dispatched
                     raise
                 fallback = self.fallback_output(user_input, significance=significance, **kwargs)
                 return AgentResult(text=fallback, response=None, data=self.parse_output(fallback), tool_calls=tool_log)
@@ -269,7 +277,10 @@ class PromptAgent:
                         f"non-JSON response from {response.provider}: {response.text[:120]!r}"
                     ))
                     fallback = self.fallback_output(user_input, significance=significance, **kwargs)
-                    return AgentResult(text=fallback, response=response, data=self.parse_output(fallback), tool_calls=tool_log)
+                    return AgentResult(
+                        text=fallback, response=response, data=self.parse_output(fallback), tool_calls=tool_log,
+                        outcome_error="invalid_final_output",
+                    )
                 return AgentResult(text=response.text, response=response, data=data, tool_calls=tool_log)
 
             for call in tool_calls:
@@ -289,6 +300,7 @@ class PromptAgent:
                     )
                 else:
                     try:
+                        tool_dispatched = True
                         result = invoke_tool(handler, args, tool_name=tool_name)
                         if isinstance(result, str) and result.startswith(f"Error: invalid arguments for {tool_name}:"):
                             dispatch_status = "dispatch_failed"
@@ -312,7 +324,10 @@ class PromptAgent:
             # actually happened so the owner can raise the ceiling or narrow
             # the task.
             limit_text = self.tool_limit_output(user_input, max_iterations, tool_log, **kwargs)
-            return AgentResult(text=limit_text, response=last_response, data=self.parse_output(limit_text), tool_calls=tool_log)
+            return AgentResult(
+                text=limit_text, response=last_response, data=self.parse_output(limit_text), tool_calls=tool_log,
+                outcome_error="tool_round_limit",
+            )
         fallback = self.fallback_output(user_input, significance=significance, **kwargs)
         return AgentResult(text=fallback, response=None, data=self.parse_output(fallback), tool_calls=tool_log)
 
