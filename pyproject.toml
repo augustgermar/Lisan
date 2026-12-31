@@ -36,6 +36,7 @@ lisan = "lisan.cli:main"
 packages = ["lisan", "lisan.providers", "lisan.tools", "lisan.agents", "lisan.schemas"]
 
 [tool.setuptools.package-data]
+"lisan" = ["prompt_templates/*.md"]
 "lisan.schemas" = ["*.json"]
 
 [tool.pytest.ini_options]

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import codecs
+import hashlib
 import json
+import os
 import re
+import stat
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -26,6 +30,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "What to search for"},
+                "cursor": {"type": "string", "description": "Use next_cursor with the same query for another page"},
                 "include_operational": {"type": "boolean", "description": "Explicitly include operational telemetry and maintenance reports"},
             },
             "required": ["query"],
@@ -33,11 +38,16 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "read_file",
-        "description": "Read the contents of a file on the local filesystem. Use to inspect configuration, code, documents, or any text file.",
+        "description": (
+            "Read a page of a local UTF-8 text file. For another page, pass the next_offset_bytes "
+            "and revision from the previous result, using the same path."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Absolute path to the file"},
+                "offset_bytes": {"type": "integer", "minimum": 0, "default": 0},
+                "revision": {"type": "string", "description": "Revision from the preceding page"},
             },
             "required": ["path"],
         },
@@ -467,8 +477,9 @@ def build_tool_handlers(
     approval_fn: Callable[[str, dict[str, Any]], bool] | None = None,
 ) -> dict[str, Callable[..., str]]:
     handlers: dict[str, Callable[..., str]] = {
-        "search_memory": lambda query, include_operational=False: search_memory(
-            query,
+        "search_memory": lambda query, include_operational=False, cursor=None: search_memory(
+            cursor=cursor,
+            query=query,
             vault=vault,
             db_path=db_path,
             conversation_id=conversation_id,
@@ -481,7 +492,7 @@ def build_tool_handlers(
         "update_skill": lambda name, old_text, new_text: _update_skill_tool(
             name=name, old_text=old_text, new_text=new_text, approval_fn=approval_fn,
         ),
-        "read_file": read_file,
+        "read_file": read_file_page,
         "execute_task": lambda task, working_directory=None: run_codex(
             task,
             working_directory=working_directory,
@@ -766,15 +777,47 @@ def search_memory(
     conversation_id: str | None = None,
     domain: str | None = None,
     include_operational: bool = False,
+    cursor: str | None = None,
 ) -> str:
-    return assemble_context(
-        query,
-        vault=vault,
-        db_path=db_path,
-        conversation_id=conversation_id,
-        domain=domain,
-        include_operational=include_operational,
+    """Return one bounded page, always retaining mandatory conflict context."""
+    from .context_budget import RetrievalPacket
+
+    limit = 4096
+    packet = assemble_context(
+        query, vault=vault, db_path=db_path, conversation_id=conversation_id,
+        domain=domain, include_operational=include_operational, lean=True, budget_chars=limit,
     )
+    if not isinstance(packet, RetrievalPacket):
+        return packet if len(packet) <= limit else "Error: unstructured memory result exceeds the page limit."
+    revision = hashlib.sha256(str(packet).encode()).hexdigest()[:24]
+    start = 0
+    records = sorted(packet.records, key=lambda record: record.rank)
+    if cursor is not None:
+        match = re.fullmatch(r"([0-9a-f]{24}):([0-9]{1,9})", str(cursor))
+        if not match or match[1] != revision or int(match[2]) >= len(records):
+            return "Error: invalid cursor or memory changed. Start the search again."
+        start = int(match[2])
+    # Only whole records. The footer includes skipped records even on the last page.
+    page = RetrievalPacket(packet.prefix, (), packet.suffix)
+    if len(str(page)) > limit - 160:
+        return "Error: required memory framing or contradictions exceed the page limit. Search is incomplete."
+    skipped = 0
+    index = start
+    while index < len(records):
+        candidate = RetrievalPacket(packet.prefix, (*page.records, records[index]), packet.suffix)
+        if len(str(candidate)) <= limit - 160:
+            page = candidate
+        elif page.records:
+            break
+        else:
+            skipped += 1
+        index += 1
+    text = str(page)
+    if skipped:
+        text += f"\n[{skipped} oversized records omitted. Search is incomplete.]"
+    if index < len(records):
+        text += f"\nnext_cursor={revision}:{index}"
+    return text
 
 
 def self_state(*, vault: Path, db_path: Path | None = None) -> str:
@@ -803,6 +846,57 @@ def read_file(path: str, *, max_bytes: int = 50 * 1024) -> str:
         return f"Error: file is not valid UTF-8 text: {file_path}"
     except Exception as exc:
         return f"Error: failed to read {file_path}: {exc}"
+
+
+_FILE_PAGE_BYTES = 8 * 1024
+
+
+def _file_revision(path: Path, info: os.stat_result) -> str:
+    identity = (str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return hashlib.sha256(repr(identity).encode()).hexdigest()
+
+
+def read_file_page(path: str, *, offset_bytes: int = 0, revision: str | None = None) -> str:
+    """Bound each tool reply at its source; never split a UTF-8 character."""
+    file = Path(path)
+    if not file.is_absolute():
+        return "Error: path must be absolute"
+    if type(offset_bytes) is not int or offset_bytes < 0 or (offset_bytes and not revision):
+        return "Error: continuation requires a nonnegative byte offset and the prior revision"
+    try:
+        fd = os.open(file, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return "Error: not a regular file"
+            current_revision = _file_revision(file, info)
+            if revision is not None and revision != current_revision:
+                return "Error: file changed; start again at byte zero"
+            if offset_bytes > info.st_size:
+                return "Error: offset beyond end of file"
+            stream.seek(offset_bytes)
+            data = stream.read(_FILE_PAGE_BYTES)
+            if _file_revision(file, os.fstat(stream.fileno())) != current_revision:
+                return "Error: file changed while being read; start again at byte zero"
+            if _file_revision(file, file.stat()) != current_revision:
+                return "Error: file was replaced while being read; start again at byte zero"
+            final = offset_bytes + len(data) >= info.st_size
+            decoder = codecs.getincrementaldecoder("utf-8")()
+            text = decoder.decode(data, final=final)
+            if final and not offset_bytes:
+                return text  # The common small-file response stays unchanged.
+            pending_bytes, _ = decoder.getstate()
+            if final:
+                return text + "\n\n[End of file.]"
+            next_offset = offset_bytes + len(data) - len(pending_bytes)
+            return (
+                text + "\n\n[More available; call read_file with the same path, "
+                f"next_offset_bytes={next_offset} as offset_bytes, and revision={current_revision}.]"
+            )
+    except UnicodeDecodeError:
+        return "Error: file page is not valid UTF-8 text at this offset"
+    except OSError:
+        return "Error: file page could not be read"
 
 
 def codex_workspace() -> str:

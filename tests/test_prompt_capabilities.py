@@ -14,7 +14,7 @@ class InterlocutorCapabilityDocsTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.prompt = (REPO / "prompts" / "interlocutor_v1.md").read_text(encoding="utf-8")
+        cls.prompt = (REPO / "lisan" / "prompt_templates" / "interlocutor_v1.md").read_text(encoding="utf-8")
         cls.cli_source = (REPO / "lisan" / "cli.py").read_text(encoding="utf-8")
 
     def test_documented_ingest_flags_exist_in_cli(self):

@@ -222,10 +222,10 @@ def test_provider_failure_preserves_dispatch_evidence(isolated, monkeypatch, aft
 
         def check(prompt, **kwargs):
             if not after_tool or effects:
-                raise context_budget.PromptBudgetError("synthetic rejection")
+                raise context_budget.PromptBudgetError("synthetic rejection", code="overhead")
             return original(prompt, **kwargs)
 
-        monkeypatch.setattr(context_budget, "fit_provider_prompt", check)
+        monkeypatch.setattr("lisan.agents.base.fit_provider_prompt", check)
     monkeypatch.setattr(agent.llm, "complete", complete)
     with pytest.raises(ProviderError) as caught:
         agent.run_json("synthetic request", provider_error_mode="raise", unattended=True, db_path=db)

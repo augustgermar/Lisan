@@ -226,6 +226,7 @@ class ConversationAgent(PromptAgent):
         from .base import invoke_tool
 
         memo: dict[str, Any] = self.__dict__.setdefault("_turn_tool_memo", {})
+        uncertain: set[str] = self.__dict__.setdefault("_uncertain_calls", set())
         wrapped: dict[str, Callable[..., Any]] = {}
         for name, handler in handlers.items():
             if name in self.READ_ONLY_TOOLS:
@@ -234,13 +235,19 @@ class ConversationAgent(PromptAgent):
 
             def _call(*, _name=name, _handler=handler, **args: Any) -> Any:
                 key = _name + "\x00" + json.dumps(args, sort_keys=True, ensure_ascii=True, default=str)
+                if key in uncertain:
+                    return "Error: earlier attempt has unknown effects. Reconcile before retrying."
                 if key in memo:
                     return (
                         "(Already executed earlier in this turn with identical arguments; "
                         "not run again. Original result follows.)\n" + str(memo[key])
                     )
+                # An exception may follow the effect. Leave this key fenced
+                # across regenerations for the remainder of this turn.
+                uncertain.add(key)
                 result = invoke_tool(_handler, args, tool_name=_name)
                 memo[key] = result
+                uncertain.remove(key)
                 return result
 
             wrapped[name] = _call

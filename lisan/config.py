@@ -136,7 +136,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "reserve_chars": 131_072,
         "per_record_chars": 100_000,
         "max_chunks": 12,
+        "final_context_chars": 180_000,
     },
+    "tracing": {"retain_text": False},
     "heuristic": {
         "thresholds": {"skip": 3, "lightweight": 6},
         "high_stakes_terms": None,
