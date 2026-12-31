@@ -2035,9 +2035,23 @@ def run_jobs_worker(
             job_type = str(job.get("job_type") or "")
             # An infrastructure exception can follow an external effect. A
             # scheduled turn/plan is not safe to replay just because it crashed.
-            retry_safe = job_type not in {"task.prompt", "plan.run"}
+            retry_safe = job_type not in {"task.prompt", "plan.run"} and not getattr(exc, "non_retryable", False)
+            outcome = None
+            if job_type == "task.run_codex":
+                from ..providers.codex import ExecutorFailure
+
+                # Even an uncoded exception might follow execution. Only a
+                # structured refusal can safely resume the regular cadence.
+                retry_safe = False
+                failure = exc if isinstance(exc, ExecutorFailure) else ExecutorFailure("executor_error")
+                outcome = {
+                    "reason_code": failure.code,
+                    "effects_status": "pre_effect" if failure.pre_effect else "unknown",
+                    "delivery_status": "not_attempted",
+                }
+                exc = failure
             updated = mark_job_failed(
-                job["id"], str(exc), retry=retry_safe, db_path=db_path, attempt_id=job["attempt_id"],
+                job["id"], str(exc), retry=retry_safe, db_path=db_path, attempt_id=job["attempt_id"], result=outcome,
             )
             processed.append(updated or get_job(job["id"], db_path=db_path) or job)
             if updated is not None:

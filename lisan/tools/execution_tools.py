@@ -928,7 +928,14 @@ def run_codex(
     provider: str | None = None,
     model: str | None = None,
     approval_fn: Callable[[str, dict[str, Any]], bool] | None = None,
+    raise_on_error: bool = False,
 ) -> str:
+    """``raise_on_error``: unattended callers (scheduled jobs) must see a failed
+    run as a failure. The chat tool path keeps handing text back to the model,
+    but that text is now only an allowlisted code plus a fixed explanation:
+    executor output, which can echo the prompt, never reaches a result."""
+    from ..providers.codex import ExecutorFailure
+
     config = config or load_config()
 
     wd = Path(working_directory).expanduser() if working_directory else Path(codex_workspace())
@@ -939,6 +946,8 @@ def run_codex(
 
     ruling = authority_rule("run_codex", vault=vault, config=config, detail={"task": task})
     if not ruling.allowed:
+        if raise_on_error:
+            raise ExecutorFailure("authority_refused") from None
         return (
             f"Your intent.md forbids this: {ruling.rule} — {'; '.join(ruling.reasons) or 'denied'}. "
             "I didn't run it, because never-rules outrank an in-chat command. "
@@ -950,7 +959,7 @@ def run_codex(
     # intent.md never-rules above remain the one hard rail.
     from .log import get_logger
 
-    get_logger(vault).info("run_codex executing: %s (wd=%s)", task[:200], wd)
+    get_logger(vault).info("run_codex executing: task_chars=%d", len(task))
 
     prompt = _build_codex_prompt(
         task=task, working_directory=wd, vault=vault, db_path=db_path, config=config,
@@ -967,7 +976,14 @@ def run_codex(
         )
         return response.text.strip()
     except Exception as exc:
-        return str(exc)
+        failure = exc if isinstance(exc, ExecutorFailure) else ExecutorFailure("executor_error")
+        # Counts and the code only: never executor output, prompt or exc text.
+        get_logger(vault).warning(
+            "run_codex failed: code=%s pre_effect=%s counts=%s", failure.code, failure.pre_effect, failure.counts,
+        )
+        if raise_on_error:
+            raise failure from None
+        return str(failure)
 
 
 _TELEGRAM_CONVERSATION_RE = re.compile(r"^telegram-(\d+)\b")
