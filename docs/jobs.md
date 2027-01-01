@@ -173,6 +173,8 @@ Every claim has an attempt ID. Completion, failure, deferral and child-PID updat
 
 Upgrade with all workers stopped; do not mix versions that do and do not enforce attempt IDs. Back up the database before upgrading. The schema additions are nullable `jobs.attempt_id` and the derived pending `job_recurrences` table. For rollback, stop workers and reconcile pending recurrence intents before returning to older code, which cannot drain them. Do not restore a stale backup over newer runtime jobs without reconciliation. Running-job age remains a recovery heuristic, not a renewable lease.
 
+Step-by-step upgrade and rollback commands: [upgrade-and-rollback-runbook.md](upgrade-and-rollback-runbook.md).
+
 ## Reconciling recurring work
 
 An uncertain failure, missing delivery acknowledgment or stale unsafe claim
