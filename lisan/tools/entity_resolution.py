@@ -26,6 +26,17 @@ from .record_fanout import basis_or_default, index_created_record
 from .reference_resolution import normalize_text, resolution_action
 
 
+def _log_entity_drop(vault: Path, name: str, draft_rel: str, reason: str) -> None:
+    """Silent drops made entity loss undebuggable (round-2 eval)."""
+    try:
+        from .identity_quarantine import log_identity_decision
+
+        log_identity_decision(vault, name=name, decision="drop", evidence={},
+                              source_ref=draft_rel, reason=reason)
+    except Exception:
+        pass
+
+
 def _create_entity_stubs(
     vault: Path,
     writer: dict[str, Any],
@@ -72,10 +83,12 @@ def _create_entity_stubs(
         # entities/people/principal.md describing the user as a third party.
         # Drop any candidate whose name carries a role token or bare role slug.
         if has_unresolved_token(name) or name.strip().lower() in {"principal", "self", "user"}:
+            _log_entity_drop(vault, name, draft_rel, "role_token")
             continue
         # The principal's own name is the same role wearing its literal form:
         # the user is represented by the primer, never as a third-party entity.
         if name.strip().lower() in _principal_alias_set(vault):
+            _log_entity_drop(vault, name, draft_rel, "principal_alias")
             continue
         normalized = name.lower()
         if normalized in seen_in_pass:
@@ -108,6 +121,7 @@ def _create_entity_stubs(
 
         pronoun_reject = {"she", "he", "they", "her", "him", "them", "it", "we", "i", "me", "us"}
         if normalized in pronoun_reject:
+            _log_entity_drop(vault, name, draft_rel, "pronoun")
             continue
         if not _looks_like_entity(name, subtype, allowlist, source_text):
             # Month names are legitimate human names in this vault, but a
@@ -121,6 +135,7 @@ def _create_entity_stubs(
                 and name in MONTH_STOPWORDS
                 and primer_cast
             ):
+                _log_entity_drop(vault, name, draft_rel, "looks_like_entity_reject")
                 continue
 
         raw_aliases = entry.get("aliases") or []
@@ -175,6 +190,10 @@ def _create_entity_stubs(
 
         existing = _match_existing_entity(vault, name, subtype, index, allowlist, source_text, summary=summary)
         if existing is not None:
+            if subtype == "person":
+                from .identity_quarantine import resolve_identity_candidates
+
+                resolve_identity_candidates(vault, name=name, entity_path=str(existing))
             _append_entity_alias(existing, name)
             for alias in aliases:
                 _append_entity_alias(existing, alias)
@@ -228,6 +247,9 @@ def _create_entity_stubs(
                     source_ref=draft_rel, entity_path=str(created.path),
                     reason="full_name_plus_corroborating_signal",
                 )
+                from .identity_quarantine import resolve_identity_candidates
+
+                resolve_identity_candidates(vault, name=name, entity_path=str(created.path))
             index_created_record(vault, created, index_conn)
             entities_touched_set.add(created.path)
             if nickname:
