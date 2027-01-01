@@ -91,6 +91,15 @@ def test_ordinary_turn_does_not_trigger_recovery(tmp_path, monkeypatch):
     assert len(llm.prompts) == 1
 
 
+def test_raw_tool_markup_is_not_a_reply_or_tool_call(tmp_path, monkeypatch):
+    raw = "<tool_call>\n<function=checkin>\n<parameter=person>me</parameter>\n</function>\n</tool_call>"
+    for reply in (raw, json.dumps({"response": raw})):
+        agent, _ = _agent(tmp_path, monkeypatch, [reply], lambda **args: "unexpected tool call")
+        result = agent.run_json('{"user_message":"Hey"}')
+        assert result["response"] == "I couldn't read the tool request. Please try again."
+        assert agent.last_tool_calls == []
+
+
 def test_registered_tool_unavailable_claim_is_retried(tmp_path, monkeypatch):
     seen = []
 

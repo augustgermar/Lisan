@@ -112,7 +112,7 @@ class RouteResolutionTests(unittest.TestCase):
 
 
 class LocalPayloadTests(unittest.TestCase):
-    def _payload(self, config: dict) -> dict:
+    def _payload(self, config: dict, prompt: str = "hello", **kwargs) -> dict:
         import json
         from unittest.mock import MagicMock, patch
 
@@ -125,7 +125,7 @@ class LocalPayloadTests(unittest.TestCase):
         response.__enter__ = lambda s: response
         response.__exit__ = lambda s, *a: False
         with patch("urllib.request.urlopen", return_value=response) as urlopen:
-            LocalClient(config).complete("hello")
+            LocalClient(config).complete(prompt, **kwargs)
         return json.loads(urlopen.call_args.args[0].data.decode("utf-8"))
 
     def test_null_default_model_omits_the_model_key(self) -> None:
@@ -141,6 +141,19 @@ class LocalPayloadTests(unittest.TestCase):
             {"providers": {"local": {"base_url": "http://127.0.0.1:8080/v1/chat/completions", "default_model": "demo"}}}
         )
         self.assertEqual(payload["model"], "demo")
+
+    def test_local_conversation_uses_json_tool_protocol(self) -> None:
+        config = {"providers": {"local": {
+            "base_url": "http://127.0.0.1:8081/v1/chat/completions",
+            "default_model": "demo",
+            "conversation_json_mode": True,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }}}
+        payload = self._payload(config, "Prompt\n\nAVAILABLE_TOOLS:\n[]", agent="interlocutor")
+        self.assertEqual(payload["response_format"], {"type": "json_object"})
+        self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual(payload["messages"][0]["role"], "system")
+        self.assertNotIn("response_format", self._payload(config, agent="interlocutor"))
 
 
 if __name__ == "__main__":
