@@ -11,6 +11,7 @@ import uuid
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+from urllib.request import urlopen
 
 from ..config import load_config
 from ..paths import sqlite_path
@@ -201,6 +202,20 @@ def _diagnose_local_provider(config: dict[str, Any]):
     diag_config = deepcopy(config)
     providers = dict(diag_config.get("providers", {}))
     local_cfg = dict(providers.get("local", {}))
+    health_url = local_cfg.get("health_url")
+    if health_url:
+        # A startup probe should stay responsive while the single model slot is busy.
+        result = ProviderDiagnosticResult(provider="local", model=local_cfg.get("default_model"), status="failed")
+        try:
+            with urlopen(health_url, timeout=5) as response:
+                health = json.load(response)
+                if isinstance(health, dict) and health.get("status") == "ok":
+                    result.status = "ok"
+                else:
+                    result.errors.append("The local server is still loading or is unhealthy.")
+        except (OSError, ValueError) as exc:
+            result.errors.append(str(exc))
+        return result
     local_cfg["timeout_seconds"] = min(int(local_cfg.get("timeout_seconds", 120)), 5)
     providers["local"] = local_cfg
     diag_config["providers"] = providers

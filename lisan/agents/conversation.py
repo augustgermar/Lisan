@@ -17,6 +17,7 @@ class ConversationAgent(PromptAgent):
     name = "interlocutor"  # shares the interlocutor's routing/model config
     prompt_file = "conversation_v1"
     output_schema_name = "conversation_output"
+    _RAW_TOOL_MARKUP = re.compile(r"\A\s*(?:```[^\n]*\n\s*)?<(?:tool_call\b|function=|parameter=)", re.IGNORECASE)
 
     def prompt(self) -> str:
         # Identity is carried by the vault, not the prompt file: a ratified
@@ -199,14 +200,18 @@ class ConversationAgent(PromptAgent):
                     result.data = {**old, "response": "I didn’t log that check-in. I don’t know why I missed the tool call."}
                     result.text = json.dumps(result.data, ensure_ascii=True)
         self.last_tool_calls = result.tool_calls or []
-        if isinstance(result.data, dict) and str(result.data.get("response") or "").strip():
-            return result.data
-        parsed = self.parse_output(result.text)
+        parsed = result.data
+        if not isinstance(parsed, dict) or not str(parsed.get("response") or "").strip():
+            parsed = self.parse_output(result.text)
+        text = str(result.text or "").strip()
         if isinstance(parsed, dict) and str(parsed.get("response") or "").strip():
+            if self._RAW_TOOL_MARKUP.match(str(parsed["response"])):
+                return {"response": "I couldn't read the tool request. Please try again."}
             return parsed
         # A plain-prose reply is a valid conversation even when the JSON
         # envelope is missing — better the words than a fallback shrug.
-        text = str(result.text or "").strip()
+        if self._RAW_TOOL_MARKUP.match(text):
+            return {"response": "I couldn't read the tool request. Please try again."}
         if text and not text.startswith("{"):
             return {"response": text}
         return {"response": ""}
