@@ -156,5 +156,37 @@ class LocalPayloadTests(unittest.TestCase):
         self.assertNotIn("response_format", self._payload(config, agent="interlocutor"))
 
 
+class DisabledProviderTests(unittest.TestCase):
+    """Synthetic eval 2027-01-01: providers.*.enabled=false was read nowhere,
+    so a disabled provider could still receive routed/fallback traffic."""
+
+    def test_routing_to_disabled_provider_raises(self) -> None:
+        config = {
+            "routing": {"default": dict(_ROUTED)},
+            "providers": {"codex": {"enabled": False}},
+        }
+        with self.assertRaises(ProviderRoutingError):
+            select_provider(config, agent="writer", significance="medium")
+
+    def test_override_to_disabled_provider_raises(self) -> None:
+        config = {"providers": {"openai": {"enabled": False}}}
+        with self.assertRaises(ProviderRoutingError):
+            select_provider(config, agent="writer", significance="medium", override_provider="openai")
+
+    def test_absent_enabled_flag_still_routes(self) -> None:
+        config = {"routing": {"default": dict(_ROUTED)}, "providers": {"codex": {}}}
+        self.assertEqual(select_provider(config, agent="writer", significance="low").provider, "codex")
+
+    def test_fallback_chain_skips_disabled_provider(self) -> None:
+        from lisan.providers.config import fallback_chain
+
+        config = {"providers": {
+            "claude": {"fallback": ["openai", "local"]},
+            "openai": {"enabled": False},
+            "local": {},
+        }}
+        self.assertEqual(fallback_chain(config, "claude"), ["claude", "local"])
+
+
 if __name__ == "__main__":
     unittest.main()
