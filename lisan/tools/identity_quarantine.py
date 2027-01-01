@@ -63,7 +63,12 @@ def _excerpt(text: str, start: int, end: int, radius: int = 180) -> str:
 
 
 def assess_person_identity(name: str, source_text: str) -> dict[str, Any]:
-    """Require a literal full-name mention plus one source-backed signal."""
+    """Require a literal mention plus source-backed signal.
+
+    Full name + any signal qualifies. A single-token name (the common
+    family case: "my daughter Alice") qualifies only on a strong
+    relationship/owner statement; weaker single-name mentions quarantine.
+    """
     tokens = [token for token in re.findall(r"[A-Za-z][A-Za-z'-]*", name)
               if token.casefold().rstrip(".") not in _TITLE_WORDS]
     pattern = _name_pattern(name)
@@ -120,7 +125,11 @@ def assess_person_identity(name: str, source_text: str) -> dict[str, Any]:
                            "start": match.start(), "end": match.end(),
                            "excerpt": _excerpt(source_text, *match.span())} for match in evidence_matches],
         "corroborating_signals": corroboration,
-        "qualified": full_name_match and len(corroboration) >= MIN_CORROBORATING_SIGNALS,
+        "qualified": bool(matches) and len(corroboration) >= MIN_CORROBORATING_SIGNALS and (
+            full_name_match
+            or (len(tokens) == 1 and len(tokens[0]) >= 3 and not tokens[0].isupper()
+                and any(s["type"] == "relationship_to_principal" for s in corroboration))
+        ),
     }
 
 
@@ -183,3 +192,33 @@ def log_identity_decision(vault: Path, *, name: str, decision: str,
     }
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(event, ensure_ascii=True, sort_keys=True) + "\n")
+
+
+def resolve_identity_candidates(vault: Path, *, name: str, entity_path: str) -> int:
+    """Mark pending candidates for a now-minted/matched person resolved.
+
+    Without this, weak mentions quarantine, a later strong mention mints,
+    and the candidate queue still asks the owner to review a settled person.
+    """
+    from ..frontmatter import load_markdown
+
+    root = vault / "quarantine" / "identity-candidates"
+    if not root.exists():
+        return 0
+    resolved = 0
+    for path in root.glob("*.md"):
+        try:
+            doc = load_markdown(path)
+        except Exception:
+            continue
+        fm = dict(doc.frontmatter)
+        if fm.get("status") != "pending_owner_review":
+            continue
+        if str(fm.get("candidate_name") or "").casefold() != name.casefold():
+            continue
+        fm["status"] = "resolved_minted"
+        fm["resolved_entity"] = entity_path
+        fm["resolved_at"] = datetime.now(UTC).isoformat()
+        write_markdown(path, fm, doc.body)
+        resolved += 1
+    return resolved

@@ -685,8 +685,8 @@ def new_open_loop(
         frontmatter["task_status"] = "pending"
         if execute_asap is not None:
             frontmatter["execute_asap"] = bool(execute_asap)
-        if due:
-            frontmatter["due"] = due
+    if due:
+        frontmatter["due"] = due
     # The delegation axis, set only when a caller passes it. The capture
     # pipeline never does — see lisan/tools/scope.py rule 2 — so a captured
     # loop is pollable but never unattended-executable, which is the whole
@@ -1726,17 +1726,26 @@ def supersede_record(vault: Path, record_id: str, db_path: Path | None = None) -
     """Mark an existing record as superseded in-place. Returns True if updated."""
     from ..paths import sqlite_path
     _db = db_path or sqlite_path()
-    if not _db.exists():
-        return False
-    conn = _db_connect(_db)
-    try:
-        row = conn.execute("SELECT path FROM files WHERE id = ?", (record_id,)).fetchone()
-    finally:
-        conn.close()
-    if not row:
-        return False
-    record_path = vault / row[0]
-    if not record_path.exists():
+    record_path: Path | None = None
+    if _db.exists():
+        conn = _db_connect(_db)
+        try:
+            row = conn.execute("SELECT path FROM files WHERE id = ?", (record_id,)).fetchone()
+        finally:
+            conn.close()
+        if row and (vault / row[0]).exists():
+            record_path = vault / row[0]
+    if record_path is None:
+        # Correction can arrive before the index knows the record (fresh
+        # claim, stale/missing DB). Files are canonical: scan frontmatter.
+        for candidate in vault.rglob("*.md"):
+            try:
+                if str(load_markdown(candidate).frontmatter.get("id") or "") == record_id:
+                    record_path = candidate
+                    break
+            except Exception:
+                continue
+    if record_path is None:
         return False
     doc = load_markdown(record_path)
     fm = dict(doc.frontmatter)

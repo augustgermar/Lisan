@@ -110,6 +110,11 @@ HEALTH_KEYWORDS = {
     "medical",
     "diagnosis",
     "therapy",
+    "therapist",
+    "counseling",
+    "counselling",
+    "psychiatrist",
+    "psychologist",
     "doctor",
     "medication",
     "symptom",
@@ -1669,23 +1674,50 @@ def _classify_source_type(path: Path) -> tuple[str, bool]:
     return "other", False
 
 
+def _keyword_hit(text: str, keywords: set[str]) -> bool:
+    """Token-aware keyword match.
+
+    Substring matching classified syntax-notes as financial ("tax" in
+    "syntax") and author-bio as sealed ("auth" in "author"), while compound
+    names like clientSecret/medicalRecords/tax2026/passwords must still hit.
+    Split camelCase, tokenize, strip trailing digits/plural s.
+    """
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
+    tokens = []
+    for tok in re.findall(r"[a-z]+[0-9]*", spaced.lower()):
+        tok = tok.rstrip("0123456789")
+        tokens.append(tok)
+        if tok.endswith("s") and len(tok) > 3:
+            tokens.append(tok[:-1])
+    token_set = set(tokens)
+    joined = " ".join(tokens)
+    for keyword in keywords:
+        kw = keyword.lower()
+        if " " in kw:
+            if kw in joined:
+                return True
+        elif kw in token_set:
+            return True
+    return False
+
+
 def _classify_sensitivity(path: Path | str, source_type: str, preview_path: Path | None = None) -> str:
-    text = f"{path} {source_type}".lower()
+    text = f"{path} {source_type}"  # preserve camelCase for _keyword_hit
     if preview_path and preview_path.exists() and preview_path.is_file():
         try:
             preview = _preview_text(preview_path)
-            text += " " + preview.lower()
+            text += " " + preview
         except Exception:
             pass
-    if any(keyword in text for keyword in SECRET_KEYWORDS):
+    if _keyword_hit(text, SECRET_KEYWORDS):
         return "sealed"
-    if any(keyword in text for keyword in FINANCIAL_KEYWORDS):
+    if _keyword_hit(text, FINANCIAL_KEYWORDS):
         return "high"
-    if any(keyword in text for keyword in LEGAL_KEYWORDS):
+    if _keyword_hit(text, LEGAL_KEYWORDS):
         return "restricted"
-    if any(keyword in text for keyword in HEALTH_KEYWORDS):
+    if _keyword_hit(text, HEALTH_KEYWORDS):
         return "restricted"
-    if any(keyword in text for keyword in WORK_KEYWORDS):
+    if _keyword_hit(text, WORK_KEYWORDS):
         return "high"
     if source_type in {"markdown", "text"}:
         return "medium"
@@ -1693,14 +1725,14 @@ def _classify_sensitivity(path: Path | str, source_type: str, preview_path: Path
 
 
 def _classify_compartments(path: str, text: str) -> list[str]:
-    lowered = f"{path} {text}".lower()
+    lowered = f"{path} {text}"
     compartments: list[str] = []
     for compartment, keywords in {
         "legal": LEGAL_KEYWORDS,
         "health": HEALTH_KEYWORDS,
         "financial": FINANCIAL_KEYWORDS,
     }.items():
-        if any(keyword in lowered for keyword in keywords):
+        if _keyword_hit(lowered, keywords):
             compartments.append(compartment)
     return compartments
 

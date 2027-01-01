@@ -269,7 +269,7 @@ class CreateEntityStubsTests(unittest.TestCase):
     def test_partial_person_name_is_quarantined_with_auditable_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             vault = Path(tmp)
-            source = "Ruth is my daughter."
+            source = "Ruth texted me. Ruth is a teacher."
             touched = _create_entity_stubs(
                 vault, {"entities_to_create": [{"name": "Ruth", "kind": "person", "summary": source}]},
                 draft_rel="drafts/person-one.md", source_text=source,
@@ -284,7 +284,17 @@ class CreateEntityStubsTests(unittest.TestCase):
             self.assertTrue(candidate["evidence"]["corroborating_signals"])
             decision_log = (vault / "quarantine" / "identity-candidates" / "decisions.jsonl").read_text()
             self.assertIn('"decision": "quarantine"', decision_log)
-            self.assertIn("Ruth is my daughter", decision_log)
+            self.assertIn("Ruth texted me", decision_log)
+
+    def test_single_name_plus_relationship_signal_mints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            source = "My daughter Alice is seven."
+            touched = _create_entity_stubs(
+                vault, {"entities_to_create": [{"name": "Alice", "kind": "person", "summary": source}]},
+                draft_rel="drafts/alice.md", source_text=source,
+            )
+            self.assertEqual([p.name for p in touched], ["alice.md"])
 
     def test_full_name_plus_relationship_signal_mints_and_logs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
