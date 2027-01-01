@@ -548,6 +548,22 @@ def _format_item_detail(
             _bounded_source_excerpt(),
             f"- link: `{item.path}`",
         ])
+    if item.type == "evidence_correction":
+        def _correction_value(key: str) -> str:
+            value = str(fm.get(key, ""))
+            if len(value) > 1600:
+                value = value[:1600] + " [… canonical correction continues …]"
+            return f"- {key}: {json.dumps(value, ensure_ascii=False)}"
+
+        return _render([
+            f"### `{item.id}`",
+            f"- corrects: `{fm.get('corrects', '')}`",
+            f"- field_corrected: {fm.get('field_corrected', '')}",
+            f"- date: {fm.get('date', '')}",
+            _correction_value("original_value") if content_trust != "untrusted" else None,
+            _correction_value("corrected_value") if content_trust != "untrusted" else None,
+            f"- link: `{item.path}`",
+        ])
     if item.type == "artifact":
         return _render([
             f"### `{item.id}`",
