@@ -438,7 +438,9 @@ class ChatPerformanceTests(unittest.TestCase):
         )
 
         self.assertTrue(result.get("provider_failure"))
-        self.assertIn("The local model provider failed before I could answer.", result["response"])
+        self.assertIn("The model provider failed before I could answer.", result["response"])
+        self.assertNotIn("local model", result["response"])
+        self.assertIn("codex", result["response"])  # the provider that actually failed is named
         self.assertIn("permission denied", result["response"].lower())
         self.assertEqual(result["queued_jobs"], [])
         self.assertEqual(result["trace"]["jobs_queued"], 0)

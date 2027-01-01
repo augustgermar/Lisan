@@ -124,6 +124,7 @@ class BudgetProviderError(ProviderError):
         self.round_number = round_number
         self.tool_dispatched = tool_dispatched
         self.detail_code = detail_code
+        self.component = component
 
 
 class _RenderedInput(str):

@@ -238,10 +238,13 @@ def budget_from_config(config: dict[str, Any] | None) -> dict[str, int]:
 
     provider_chars = _int("provider_input_chars", DEFAULT_PROVIDER_INPUT_CHARS)
     reserve = _int("reserve_chars", DEFAULT_RESERVE_CHARS)
-    # A reserve at or above the ceiling would leave no budget at all; fall
-    # back to a proportional reserve rather than packing into nothing.
-    if reserve >= provider_chars:
-        reserve = provider_chars // 8
+    # The reserve is headroom, not a fixed tax: never more than a quarter of the
+    # ceiling. With the default 131,072 reserve, any ceiling between ~131k and
+    # ~171k used to leave a budget smaller than the fixed conversation prompt
+    # (about 40k characters), and a reserve at or above the ceiling left nothing.
+    # A quarter keeps every explicit reserve up to 25% of the ceiling exactly as
+    # configured and makes the budget non-decreasing in the ceiling.
+    reserve = min(reserve, provider_chars // 4)
     return {
         "budget_chars": provider_chars - reserve,
         "per_record_chars": _int("per_record_chars", DEFAULT_PER_RECORD_CHARS),

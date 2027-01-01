@@ -248,6 +248,7 @@ class LisanLLM:
         # applies only to routed calls.
         chain = [selected.provider] if (provider or model) else fallback_chain(self.config, selected.provider)
         last_exc: Exception | None = None
+        attempts: list[dict[str, str]] = []
         for position, chosen in enumerate(chain):
             try:
                 return self._complete_with(
@@ -258,6 +259,8 @@ class LisanLLM:
                 )
             except Exception as exc:
                 last_exc = exc
+                # Names and exception classes only: never provider text.
+                attempts.append({"provider": chosen, "error_type": exc.__class__.__name__})
                 if position + 1 < len(chain):
                     print(
                         f"[lisan] provider {chosen!r} failed for agent {agent!r} "
@@ -265,6 +268,10 @@ class LisanLLM:
                         file=sys.stderr, flush=True,
                     )
         assert last_exc is not None
+        try:
+            last_exc.provider_attempts = attempts  # lets the caller name who actually failed
+        except AttributeError:
+            pass
         raise last_exc
 
     def _complete_with(
