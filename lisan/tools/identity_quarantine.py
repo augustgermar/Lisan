@@ -63,7 +63,12 @@ def _excerpt(text: str, start: int, end: int, radius: int = 180) -> str:
 
 
 def assess_person_identity(name: str, source_text: str) -> dict[str, Any]:
-    """Require a literal full-name mention plus one source-backed signal."""
+    """Require a literal mention plus source-backed signal.
+
+    Full name + any signal qualifies. A single-token name (the common
+    family case: "my daughter Alice") qualifies only on a strong
+    relationship/owner statement; weaker single-name mentions quarantine.
+    """
     tokens = [token for token in re.findall(r"[A-Za-z][A-Za-z'-]*", name)
               if token.casefold().rstrip(".") not in _TITLE_WORDS]
     pattern = _name_pattern(name)
@@ -120,7 +125,11 @@ def assess_person_identity(name: str, source_text: str) -> dict[str, Any]:
                            "start": match.start(), "end": match.end(),
                            "excerpt": _excerpt(source_text, *match.span())} for match in evidence_matches],
         "corroborating_signals": corroboration,
-        "qualified": full_name_match and len(corroboration) >= MIN_CORROBORATING_SIGNALS,
+        "qualified": bool(matches) and len(corroboration) >= MIN_CORROBORATING_SIGNALS and (
+            full_name_match
+            or (len(tokens) == 1 and len(tokens[0]) >= 3 and not tokens[0].isupper()
+                and any(s["type"] == "relationship_to_principal" for s in corroboration))
+        ),
     }
 
 
