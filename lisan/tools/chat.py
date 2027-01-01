@@ -454,11 +454,14 @@ def _process_chat_turn(
     except ProviderError as exc:
         log_error(vault, "chat.process_chat_turn.provider", exc)
         short_reason = _short_provider_reason(exc)
-        error_message = f"The local model provider failed before I could answer. Provider error: {short_reason}"
+        error_message = _provider_failure_message(exc, short_reason)
         result["response"] = error_message
         result["error"] = error_message
         result["provider_failure"] = True
         result["provider_error_type"] = exc.__class__.__name__
+        attempts = getattr(exc, "provider_attempts", None)
+        if isinstance(attempts, list) and attempts:
+            result["provider_attempts"] = attempts
         if getattr(exc, "reason_code", None) == "prompt_budget_exceeded":
             result["reason_code"] = exc.reason_code
         if isinstance(getattr(exc, "tool_dispatched", None), bool):
@@ -496,6 +499,28 @@ def _cli_approval_fn(
     output_fn("Approved." if approved else "Not approved; action will not run.")
     return approved
 
+
+
+def _provider_failure_message(exc: Exception, short_reason: str) -> str:
+    """Say what actually happened. A budget refusal happens before any provider
+    is chosen, so it must not be reported as a provider (let alone a local one) failing."""
+    if getattr(exc, "reason_code", None) == "prompt_budget_exceeded":
+        detail = getattr(exc, "detail_code", "overhead")
+        component = getattr(exc, "component", None)
+        part = f"; largest part: {component}" if component else ""
+        return (
+            f"I could not send that to any model: the prompt is over the configured size budget "
+            f"({detail}{part}), so no provider was called. Shorten the message, or raise "
+            f"context.provider_input_chars if your providers allow it."
+        )
+    attempts = getattr(exc, "provider_attempts", None)
+    names = [
+        f"{a.get('provider')} ({a.get('error_type')})"
+        for a in (attempts if isinstance(attempts, list) else [])
+        if isinstance(a, dict) and a.get("provider")
+    ]
+    tried = f" Tried: {', '.join(names)}." if names else ""
+    return f"The model provider failed before I could answer.{tried} Provider error: {short_reason}"
 
 
 def _short_provider_reason(exc: Exception) -> str:
