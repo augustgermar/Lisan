@@ -131,6 +131,94 @@ def _bootstrap_runtime(vault: Path, *, ensure_schema: bool = False) -> None:
         conn.close()
 
 
+def _read_input(path: str) -> str:
+    if path == "-":
+        return sys.stdin.read()
+    return Path(path).expanduser().read_text(encoding="utf-8")
+
+
+def _identity_command(args: argparse.Namespace) -> int:
+    from .tools import agent_keys
+    from .tools.primer_index import (
+        assistant_aliases,
+        assistant_display_name,
+        assistant_hash,
+        assistant_key_fingerprint,
+        assistant_name,
+        assistant_say_it,
+        assistant_verify_phrase,
+        principal_name,
+    )
+
+    vault: Path = args.vault
+    try:
+        if args.identity_command == "show":
+            digest = assistant_hash(vault)
+            if not digest:
+                print("No agent identity yet. Run `lisan chat` to go through setup.")
+                return 1
+            print(f"name:          {assistant_display_name(vault)}")
+            if assistant_display_name(vault) != assistant_name(vault):
+                print(f"canonical:     {assistant_name(vault)}")
+            if assistant_say_it(vault):
+                print(f"say it:        {assistant_say_it(vault)}")
+            print(f"hash:          {digest}")
+            fingerprint = assistant_key_fingerprint(vault)
+            if fingerprint:
+                print(f"signing key:   {fingerprint}")
+                print(f"verify phrase: {assistant_verify_phrase(vault)}")
+            else:
+                print("signing key:   none (create one with `lisan identity keygen`)")
+            return 0
+        if args.identity_command == "keygen":
+            key = agent_keys.setup_signing(vault)
+            print(f"signing key:   {key.fingerprint}")
+            print(f"verify phrase: {key.verify_phrase}")
+            print(f"private key:   {key.private_path}")
+            print("The private key stays in the credentials folder, outside the vault. Back it up:")
+            print("without it this agent cannot prove its identity to agents that pinned it.")
+            return 0
+        if args.identity_command == "sign":
+            print(agent_keys.sign_message(vault, _read_input(args.file), to=args.to), end="")
+            return 0
+        if args.identity_command == "verify":
+            result = agent_keys.verify_message(vault, _read_input(args.file))
+            print(agent_keys.describe(result))
+            return 0 if result.authentic else 1
+        if args.identity_command == "trust":
+            result = agent_keys.trust_sender(vault, _read_input(args.file), replace=args.replace)
+            print(f"Pinned {result.sender} ({result.fingerprint}).")
+            print(f"Verify phrase: {result.verify_phrase}")
+            return 0
+        if args.identity_command == "known":
+            known = agent_keys.load_known_agents()
+            if not known:
+                print("No agents pinned yet.")
+            for agent, entry in sorted(known.items(), key=lambda item: str(item[1].get("name"))):
+                print(f"{entry.get('name')}  {entry.get('fingerprint')}  {entry.get('verify_phrase')}  "
+                      f"agent {agent[:16]}…  pinned {entry.get('trusted_at')}")
+            return 0
+        if args.identity_command == "check-name":
+            from .tools.callsign import assess_name
+
+            avoid = [principal_name(vault), *sorted(assistant_aliases(vault))] if assistant_hash(vault) else []
+            warnings = assess_name(args.name, avoid=[a for a in avoid if a and a.lower() != args.name.lower()])
+            if not warnings:
+                print(f"{args.name}: no problems found.")
+                return 0
+            print(f"{args.name} may be hard to use by voice:")
+            for warning in warnings:
+                print(f"  - {warning}")
+            return 1
+    except agent_keys.SigningUnavailable as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     from . import __version__
     parser = argparse.ArgumentParser(prog="lisan")
@@ -740,6 +828,35 @@ def build_parser() -> argparse.ArgumentParser:
     update_config = update_subparsers.add_parser("config", help="Show or change the update posture")
     update_config.add_argument("--mode", choices=["automatic", "notify", "off"], default=None)
 
+    identity_cmd = subparsers.add_parser(
+        "identity", help="This agent's name, signing key, and signed messages to and from other agents"
+    )
+    identity_subparsers = identity_cmd.add_subparsers(dest="identity_command", required=True)
+    identity_show = identity_subparsers.add_parser("show", help="Name, pronunciation, hash, key fingerprint, verify phrase")
+    identity_show.add_argument("--vault", type=Path, default=vault_root())
+    identity_keygen = identity_subparsers.add_parser(
+        "keygen", help="Give this agent a signing key (kept in the credentials folder) and record it"
+    )
+    identity_keygen.add_argument("--vault", type=Path, default=vault_root())
+    identity_sign = identity_subparsers.add_parser("sign", help="Sign a message as this agent")
+    identity_sign.add_argument("file", nargs="?", default="-", help="File to sign (default: stdin)")
+    identity_sign.add_argument("--to", default="*", help="Recipient agent's name or hash (default: anyone)")
+    identity_sign.add_argument("--vault", type=Path, default=vault_root())
+    identity_verify = identity_subparsers.add_parser("verify", help="Check a signed message")
+    identity_verify.add_argument("file", nargs="?", default="-", help="File to check (default: stdin)")
+    identity_verify.add_argument("--vault", type=Path, default=vault_root())
+    identity_trust = identity_subparsers.add_parser(
+        "trust", help="Pin the sender's key after confirming its verify phrase with its owner"
+    )
+    identity_trust.add_argument("file", nargs="?", default="-", help="A signed message from that agent (default: stdin)")
+    identity_trust.add_argument("--replace", action="store_true", help="Replace a different key already pinned for that agent")
+    identity_trust.add_argument("--vault", type=Path, default=vault_root())
+    identity_known = identity_subparsers.add_parser("known", help="List agents whose keys are pinned")
+    identity_known.add_argument("--vault", type=Path, default=vault_root())
+    identity_name = identity_subparsers.add_parser("check-name", help="How well a name works when spoken")
+    identity_name.add_argument("name")
+    identity_name.add_argument("--vault", type=Path, default=vault_root())
+
     logs = subparsers.add_parser("logs", help="Show recent log entries")
     logs.add_argument("--vault", type=Path, default=vault_root())
     logs.add_argument("--tail", type=int, default=50, metavar="N")
@@ -1166,6 +1283,9 @@ def main(argv: list[str] | None = None) -> int:
         report = restart_service(db_path=args.db_path, force=args.force)
         print(render_restart_report(report))
         return 0 if report.get("restarted") or report.get("reason") == "jobs_in_flight" else 1
+
+    if args.command == "identity":
+        return _identity_command(args)
 
     if args.command == "update":
         from .tools.self_update import (

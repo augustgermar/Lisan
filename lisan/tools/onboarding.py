@@ -8,6 +8,7 @@ from ..frontmatter import dump_markdown, write_markdown
 from ..paths import write_high_stakes_seed
 from ..utils import slugify, today_iso
 from .agent_namer import AgentIdentity, generate_agent_identity
+from .callsign import assess_name
 from .primer_index import (
     assistant_display_name,
     assistant_hash,
@@ -93,6 +94,7 @@ def _identity_core_text(
     principal: str,
     assistant: AgentIdentity,
     nickname: str | None,
+    signing_key=None,
 ) -> str:
     principal = principal.strip() or "the principal"
     principal_aliases = _principal_aliases(principal)
@@ -101,6 +103,14 @@ def _identity_core_text(
     if assistant_display and assistant_display != assistant.name:
         assistant_aliases.append(assistant_display)
     nickname_line = f'"{_yaml_escape(nickname.strip())}"' if nickname and nickname.strip() else "null"
+    extra = []
+    if assistant.say_it:
+        extra.append(f'  say_it: "{_yaml_escape(assistant.say_it)}"')
+    if signing_key is not None:
+        extra.append(f'  public_key: "{signing_key.public_key}"')
+        extra.append(f'  key_fingerprint: "{signing_key.fingerprint}"')
+        extra.append(f'  verify_phrase: "{signing_key.verify_phrase}"')
+    extra_assistant_lines = "".join("\n" + line for line in extra)
     content = f'''---
 principal:
   name: "{_yaml_escape(principal)}"
@@ -112,7 +122,7 @@ assistant:
   software: "Lisan"
   hash: "{assistant.sha256}"
   seed: "{assistant.seed}"
-  aliases: {_flow_list(assistant_aliases)}
+  aliases: {_flow_list(assistant_aliases)}{extra_assistant_lines}
 deixis_frame: |
   I / me / {assistant_display} = the assistant (software; no body, no family of its own).
   you / your = {principal}, the principal. Every stored record describes you.
@@ -169,6 +179,7 @@ def _write_identity_core(
     *,
     agent_identity: AgentIdentity | None = None,
     nickname: str | None = None,
+    signing_key=None,
 ) -> None:
     """Write the structured principal/assistant/deixis source-of-truth."""
     safe_name = (name or "").replace('"', "").strip()
@@ -213,6 +224,7 @@ no family, no history of its own.
         principal=safe_name,
         assistant=agent_identity,
         nickname=nickname,
+        signing_key=signing_key,
     )
     _ceremony_write_kernel(path, content)
 
@@ -381,14 +393,9 @@ def run_onboarding(vault: Path) -> bool:
     config = load_config()
     startup_check(vault, config)
 
-    # ── Step 2: agent identity generation ────────────────────────────────────
-    choice = _prompt_agent_identity()
-    if choice is None:
-        _skip_message(vault)
-        return False
-    agent_identity, custom_nickname = choice
-
-    # ── Step 3: principal name ───────────────────────────────────────────────
+    # ── Step 2: principal name ───────────────────────────────────────────────
+    # Asked before the agent is named, so the agent's name can be chosen to
+    # sound unlike the person who will be saying it.
     principal = _ask("What's your name?", allow_blank=False)
     while principal == "":
         print(color("  Please enter a name or /skip.", DIM))
@@ -400,12 +407,20 @@ def run_onboarding(vault: Path) -> bool:
         _skip_message(vault)
         return False
 
+    # ── Step 3: agent identity generation ────────────────────────────────────
+    choice = _prompt_agent_identity(_names_to_avoid(vault, principal))
+    if choice is None:
+        _skip_message(vault)
+        return False
+    agent_identity, custom_nickname = choice
+
     # ── Step 4: open prompt ──────────────────────────────────────────────────
     background = _ask("Tell me something about yourself.", allow_blank=True)
     if background is None:
         _skip_message(vault)
         return False
 
+    signing_key = _create_signing_key(agent_identity, custom_nickname)
     _write_identity(
         identity_path,
         name=principal,
@@ -418,6 +433,7 @@ def run_onboarding(vault: Path) -> bool:
         name=principal,
         agent_identity=agent_identity,
         nickname=custom_nickname,
+        signing_key=signing_key,
     )
     _write_operating_style(operating_path)
     _write_high_stakes(high_stakes_path)
@@ -435,6 +451,9 @@ def run_onboarding(vault: Path) -> bool:
     print(color(f"  Name: {display_name}", DIM))
     if custom_nickname and custom_nickname != agent_identity.name:
         print(color(f"  Canonical: {agent_identity.name}", DIM))
+    if signing_key is not None:
+        print(color(f"  Signing key: {signing_key.fingerprint}", DIM))
+        print(color(f"  Verify phrase: {signing_key.verify_phrase}", DIM))
     print(color("  You can edit them anytime at:", DIM))
     print(color(f"    {identity_path}", DIM))
     print(color(f"    {identity_core_path}", DIM))
@@ -471,16 +490,49 @@ def _prompt_update_mode() -> None:
         print(color("  Skipped — set this later with `lisan update config --mode automatic|notify`.", DIM))
 
 
-def _prompt_agent_identity() -> tuple[AgentIdentity, str | None] | None:
+def _names_to_avoid(vault: Path, principal: str | None) -> list[str]:
+    """Names the agent's name must not sound like: the principal, and the
+    people and agents the vault already knows about."""
+    names: list[str] = []
+    if principal:
+        names.append(principal)
+        names.extend(principal.split())
+    for kind in ("people", "agents"):
+        folder = vault / "entities" / kind
+        if folder.is_dir():
+            for path in sorted(folder.glob("*.md"))[:400]:
+                names.append(path.stem.replace("-", " ").split(" ")[0])
+    return [n for n in dict.fromkeys(n.strip() for n in names) if n]
+
+
+def _create_signing_key(agent_identity: AgentIdentity, nickname: str | None):
+    """Make the agent's signing key. Setup goes on without one if it can't."""
+    from .agent_keys import SigningUnavailable, ensure_agent_key
+
+    try:
+        return ensure_agent_key(agent_identity.sha256, comment=f"lisan:{nickname or agent_identity.name}")
+    except SigningUnavailable as exc:
+        print(color(f"  No signing key: {exc}", DIM))
+        print(color("  Add one later with `lisan identity keygen`.", DIM))
+        return None
+
+
+def _prompt_agent_identity(avoid: list[str] | None = None) -> tuple[AgentIdentity, str | None] | None:
+    avoid = list(avoid or [])
+    agent_identity = None
     while True:
-        agent_identity = generate_agent_identity()
+        if agent_identity is None:
+            agent_identity = generate_agent_identity(avoid=avoid)
         print(color("  Your agent's identity has been generated.", BOLD))
         print()
         print(color(f"  Hash:  {agent_identity.sha256}", DIM))
         print(color(f"  Name:  {agent_identity.name}", DIM))
+        if agent_identity.say_it:
+            print(color(f"  Say:   {agent_identity.say_it}", DIM))
         print()
         print(color("  This hash uniquely identifies this agent instance.", DIM))
-        print(color("  The name is a human-readable projection of that hash.", DIM))
+        print(color("  The name is derived from that hash and chosen to be easy to say and", DIM))
+        print(color("  recognize by voice, and unlike your name and everyday words.", DIM))
         print()
         print(color("  [1] Keep the generated name", DIM))
         print(color("  [2] Generate a new identity", DIM))
@@ -492,15 +544,27 @@ def _prompt_agent_identity() -> tuple[AgentIdentity, str | None] | None:
         if choice == "1":
             return agent_identity, None
         if choice == "2":
+            avoid.append(agent_identity.name)   # a fresh name, not a near-twin of the rejected one
+            agent_identity = None
             continue
         if choice == "3":
             custom = _ask("Choose the displayed name:", allow_blank=True)
             if custom is None:
                 return None
             custom = custom.strip()
-            if custom:
-                return agent_identity, custom
-            return agent_identity, None
+            if not custom:
+                return agent_identity, None
+            warnings = assess_name(custom, avoid=[a for a in avoid if a != agent_identity.name])
+            if warnings:
+                print(color(f"  Heads up: {custom} may be hard to use by voice:", DIM))
+                for warning in warnings:
+                    print(color(f"    - {warning}", DIM))
+                keep = _ask(f"Use {custom} anyway? [y/N]", allow_blank=True)
+                if keep is None:
+                    return None
+                if keep.strip().lower() not in ("y", "yes"):
+                    continue
+            return agent_identity, custom
         print(color("  Please choose 1, 2, or 3.", DIM))
 
 

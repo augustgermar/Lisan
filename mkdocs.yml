@@ -50,6 +50,7 @@ nav:
     - Release Readiness: release_readiness_workorder.md
   - Operations:
     - Adjutant Daemon: adjutant_daemon.md
+    - Agent Identity and Signing: agent_identity.md
     - Agent Skills: skills.md
     - Feature Inventory: feature_inventory.md
     - Jobs System: jobs.md

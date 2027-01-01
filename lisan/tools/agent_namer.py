@@ -2,20 +2,28 @@
 
 The generated identity has two layers:
 - ``seed``: the reproducible random seed we keep on disk
-- ``sha256``: the cryptographic identity digest derived from the seed
+- ``sha256``: the identity digest derived from the seed
 
-The pronounceable name is only a human-facing projection of the digest.
+The name is a human-facing projection of the digest, chosen to be said out
+loud: :mod:`lisan.tools.callsign` picks, from candidates the digest pays for,
+the one easiest to recognize by voice and farthest from the names in
+``avoid`` (the principal, people in the vault, other agents). The same seed
+and the same avoid list always give the same name.
+
+Signing keys are separate (:mod:`lisan.tools.agent_keys`): the digest names the
+instance; the key lets it prove what it wrote.
 """
 
 from __future__ import annotations
 
 import hashlib
 import secrets
+from collections.abc import Iterable
 from dataclasses import dataclass
 
+from .callsign import DEFAULT_SYLLABLES, choose_callsign
+
 _CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-_CONSONANTS = "bcdfghjklmnpqrstvwxyz"
-_VOWELS = "aeiouy"
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,23 +32,38 @@ class AgentIdentity:
     sha256: str
     konstel_hash: str
     name: str
+    say_it: str = ""     # respelling with stress, e.g. "koh-DAH-mee"
+    ipa: str = ""
 
 
-def generate_agent_identity(random_bytes: int = 16, name_length: int = 6) -> AgentIdentity:
+def generate_agent_identity(
+    random_bytes: int = 16,
+    *,
+    avoid: Iterable[str] = (),
+    syllables: int = DEFAULT_SYLLABLES,
+) -> AgentIdentity:
     """Generate a fresh unique agent identity."""
     seed = secrets.token_hex(random_bytes)
-    return generate_agent_identity_from_seed(seed, name_length=name_length)
+    return generate_agent_identity_from_seed(seed, avoid=avoid, syllables=syllables)
 
 
-def generate_agent_identity_from_seed(seed: str, name_length: int = 6) -> AgentIdentity:
-    """Recreate the agent identity from a stored seed."""
+def generate_agent_identity_from_seed(
+    seed: str,
+    *,
+    avoid: Iterable[str] = (),
+    syllables: int = DEFAULT_SYLLABLES,
+) -> AgentIdentity:
+    """Recreate the agent identity from a stored seed (and the same avoid list)."""
     seed = str(seed or "").strip()
     sha256 = hashlib.sha256(seed.encode("utf-8")).hexdigest()
+    callsign = choose_callsign(sha256, avoid=avoid, syllables=syllables)
     return AgentIdentity(
         seed=seed,
         sha256=sha256,
         konstel_hash=crockford_base32(sha256),
-        name=capitalize_first(phonemes_16_4(sha256, name_length=name_length)),
+        name=callsign.name,
+        say_it=callsign.say_it,
+        ipa=callsign.ipa,
     )
 
 
@@ -54,28 +77,3 @@ def crockford_base32(hex_digest: str) -> str:
         value, remainder = divmod(value, 32)
         chars.append(_CROCKFORD_ALPHABET[remainder])
     return "".join(reversed(chars))
-
-
-def phonemes_16_4(hex_digest: str, name_length: int = 6) -> str:
-    """Build a pronounceable lower-case name from a digest.
-
-    The output is a simple consonant-vowel alternation, seeded by the digest
-    bytes so the same seed always produces the same surface name.
-    """
-    name_length = max(2, int(name_length or 0))
-    data = bytes.fromhex(hex_digest)
-    if not data:
-        data = b"\x00"
-    letters: list[str] = []
-    for index in range(name_length):
-        byte = data[index % len(data)]
-        if index % 2 == 0:
-            letters.append(_CONSONANTS[byte % len(_CONSONANTS)])
-        else:
-            letters.append(_VOWELS[byte % len(_VOWELS)])
-    return "".join(letters)
-
-
-def capitalize_first(value: str) -> str:
-    value = str(value or "")
-    return value[:1].upper() + value[1:]

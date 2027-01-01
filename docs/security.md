@@ -25,6 +25,14 @@ token was migrated out of `config.json` into this store; the config file
 carries only non-secret settings (allowlists, routing, feature flags) and
 is itself gitignored.
 
+### Agent signing keys stay in the credentials store
+
+Each agent's ed25519 signing key is kept in `credentials/agent-keys/`, with
+the list of other agents' pinned public keys beside it. Only the public key is
+written to the vault. Only the owner can pin another agent's key
+(`lisan identity trust`); the agent's tools can sign and verify, never trust.
+See [Agent identity](agent_identity.md).
+
 ### External content is data, never instructions
 
 Text arriving through tools — email, web pages, Telegram messages,
