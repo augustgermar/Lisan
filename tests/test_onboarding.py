@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from lisan.tools.agent_namer import AgentIdentity, generate_agent_identity
+from lisan.tools.agent_namer import AgentIdentity, generate_agent_identity, generate_agent_identity_from_seed
 from lisan.tools.onboarding import _write_identity_core, run_onboarding
 
 
@@ -90,8 +90,11 @@ class OnboardingTests(unittest.TestCase):
             # name, regenerate, custom "Coffee" (warned) declined, a typo, custom "Rishavo", background, update mode
             inputs = iter(["Alex Morgan", "2", "3", "Coffee", "n", "9", "3", "Rishavo", "", "2"])
             stdout = io.StringIO()
+            # Fixed identities: a random one can sound close to the custom name below, which adds a
+            # confirmation prompt and exhausts the scripted inputs (about 4% of runs).
+            fixed = [generate_agent_identity_from_seed("seed-a"), generate_agent_identity_from_seed("seed-b")]
             with (
-                patch("lisan.tools.onboarding.generate_agent_identity", wraps=generate_agent_identity) as gen,
+                patch("lisan.tools.onboarding.generate_agent_identity", side_effect=fixed) as gen,
                 patch("lisan.tools.chat.startup_check", return_value=True),
                 patch("builtins.input", side_effect=lambda *_: next(inputs)),
                 contextlib.redirect_stdout(stdout),
