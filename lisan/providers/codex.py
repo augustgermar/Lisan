@@ -288,10 +288,22 @@ EXECUTOR_FAILURES: dict[str, tuple[str, bool]] = {
     ),
 }
 
+# Captured from a real `codex exec --json` refusal (Dec 31 2026, ChatGPT-account login):
+# thread.started, an item.completed warning that model metadata was not found,
+# turn.started, error, turn.failed; the message is plain text, not a JSON envelope.
+_PLAIN_REFUSAL = re.compile(r"^The '[^'\n]{1,200}' model is not supported when using Codex with a ChatGPT account\.$")
+_METADATA_WARNING = re.compile(r"^Model metadata for `[^`\n]{1,200}` not found\.")
+
+
 def _model_error(message: object) -> bool:
-    """Only a provider error envelope, never a phrase copied into free text."""
+    """A provider refusal of the model, never a phrase copied into free text.
+
+    Two observed forms: the plain-text ChatGPT-account message (an exact
+    pattern, anchored at both ends) and a provider JSON error envelope."""
     if not isinstance(message, str):
         return False
+    if _PLAIN_REFUSAL.fullmatch(message):
+        return True
     raw = re.sub(r"^unexpected status (?:400 Bad Request|404 Not Found):\s*", "", message)
     try:
         envelope = json.loads(raw)
@@ -299,6 +311,16 @@ def _model_error(message: object) -> bool:
         return False
     error = envelope.get("error") if isinstance(envelope, dict) else None
     return isinstance(error, dict) and error.get("code") == "model_not_found"
+
+
+def _is_metadata_warning(event: dict) -> bool:
+    """The one non-execution item the CLI emits before a refusal: a warning, not work."""
+    item = event.get("item")
+    return (
+        event.get("type") == "item.completed" and isinstance(item, dict)
+        and item.get("type") == "error" and item.get("severity") == "warning"
+        and isinstance(item.get("message"), str) and bool(_METADATA_WARNING.match(item["message"]))
+    )
 
 
 def _trusted_model_refusal(returncode: int, stdout: str) -> bool:
@@ -322,6 +344,9 @@ def _trusted_model_refusal(returncode: int, stdout: str) -> bool:
         if not isinstance(event, dict):
             return False
         kind = event.get("type")
+        if _is_metadata_warning(event):
+            events.append("warning")
+            continue
         events.append(kind)
         if kind in ("thread.started", "turn.started"):
             continue
@@ -334,8 +359,12 @@ def _trusted_model_refusal(returncode: int, stdout: str) -> bool:
             return False
         if not _model_error(message):
             return False
-    return events in (["thread.started", "turn.started", "error", "turn.failed"],
-                      ["thread.started", "turn.started", "turn.failed"])
+    core = [k for k in events if k != "warning"]
+    # At most one warning, and only between thread.started and turn.started.
+    if events.count("warning") > 1 or ("warning" in events and events[:3] != ["thread.started", "warning", "turn.started"]):
+        return False
+    return core in (["thread.started", "turn.started", "error", "turn.failed"],
+                    ["thread.started", "turn.started", "turn.failed"])
 
 
 def _final_message_from_events(stdout: str) -> str:
