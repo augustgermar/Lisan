@@ -34,13 +34,23 @@ and audit without error.
    sqlite3 <DB> ".backup /tmp/jobs-copy.sqlite"
    sqlite3 -header /tmp/jobs-copy.sqlite < docs/upgrade-inspect-legacy-slots.sql
    ```
-   The query prints ids, types, times and the first 80 characters of an error,
-   never payloads. For each row: if the prior occurrence succeeded, leave it. If
-   it failed in a way that leaves the effect unknown (worker died, delivery not
-   confirmed, timeout), check the outside world, and if unsure run
-   `lisan jobs cancel <slot-id> --db-path <DB>` and recreate the schedule once
-   you have decided. A job still `running` is failed and its next slot held once
-   it is 45 minutes old.
+   The query prints ids, types, times, attempt counts and the first 80
+   characters of errors, never payloads. Rows flagged `REVIEW OWN FAILURE`
+   come first. Judge each row in this order:
+   1. **The slot's own history (`own_review`, `attempts`, `own_error`).** A slot
+      in `retry_wait`, or with attempts or an error, is a failed occurrence that
+      the worker will run again when due, and its effect may already have
+      happened (worker died, delivery not confirmed, timeout). A clean previous
+      occurrence does not make it safe. Check the outside world; if the effect
+      happened or you are unsure, cancel it:
+      `lisan jobs cancel <slot-id> --db-path <DB>`, and recreate the schedule
+      once you have decided.
+   2. **Only then the previous occurrence (`prior_occurrence`).** If the slot is
+      clean (`own ok`) and the prior succeeded, leave it. If the prior failed in
+      a way that leaves the effect unknown, apply the same check and cancel
+      when unsure.
+   A job still `running` is failed and its next slot held once it is 45 minutes
+   old.
 4. Deploy the new code and start workers. The first open adds the new `jobs`
    columns and the `job_recurrences` table.
 5. Run `lisan jobs audit` and `lisan jobs list --status held`. New held rows
