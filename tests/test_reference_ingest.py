@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import types
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -81,7 +82,9 @@ Participants keep control over their budgets.
         self.assertEqual(fm["source_section"], "Budget Authority")
         self.assertIn("entity.maya", fm["links"])
         self.assertTrue(any(link.startswith("entity.organization.") for link in fm["links"]))
-        self.assertEqual(fm["review_after"][:4], "2027")
+        # Derived from the same rule (365 days from today, UTC) so the test does not
+        # fail when the calendar year rolls over.
+        self.assertEqual(fm["review_after"][:4], str((datetime.now(UTC).date() + timedelta(days=365)).year))
 
         orgs = list((self.vault / "entities" / "organizations").glob("*.md"))
         self.assertTrue(orgs)
