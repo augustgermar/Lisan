@@ -316,6 +316,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     rebuild = subparsers.add_parser("rebuild-index", help="Rebuild SQLite and embeddings")
     rebuild.add_argument("--vault", type=Path, default=vault_root())
+    rebuild.add_argument(
+        "--reembed-all",
+        action="store_true",
+        help="Re-embed every passage instead of reusing vectors for unchanged ones",
+    )
 
     health = subparsers.add_parser("health", help="Write a health report")
     health.add_argument("--vault", type=Path, default=vault_root())
@@ -1662,7 +1667,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     if args.command == "rebuild-index":
-        counts = rebuild_index(args.vault)
+        counts = rebuild_index(args.vault, reuse_embeddings=not args.reembed_all)
         print(json.dumps(counts, indent=2))
         return 0
 

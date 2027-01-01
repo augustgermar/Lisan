@@ -325,7 +325,17 @@ CREATE INDEX IF NOT EXISTS idx_jobs_coalesce
 """
 
 
-def rebuild_index(vault: Path | None = None, db_path: Path | None = None, embeddings_file: Path | None = None) -> dict[str, int]:
+def rebuild_index(
+    vault: Path | None = None,
+    db_path: Path | None = None,
+    embeddings_file: Path | None = None,
+    *,
+    reuse_embeddings: bool = True,
+) -> dict[str, int]:
+    """Rebuild the SQLite index and embeddings.bin from the vault's markdown.
+
+    Unchanged passages keep their existing vectors (see ``_embed_and_write``);
+    pass ``reuse_embeddings=False`` to force a full re-embed."""
     vault = vault or vault_root()
     db_path = db_path or sqlite_path()
     # The embedding store belongs NEXT TO the SQLite index it mirrors — the two
@@ -374,7 +384,7 @@ def rebuild_index(vault: Path | None = None, db_path: Path | None = None, embedd
                 conn.commit()
         conn.commit()
         embed_targets = _embed_targets_from_index(vault, conn)
-        _embed_and_write(conn, embed_targets, embeddings_file)
+        _embed_and_write(conn, embed_targets, embeddings_file, reuse_existing=reuse_embeddings)
         conn.commit()
         # Post-commit (the lock is released): re-materialize every active
         # schedule's alarm job from the freshly indexed records.
@@ -1040,13 +1050,86 @@ def _embed_and_write(
     conn: sqlite3.Connection,
     embed_targets: list[tuple[str, str]],
     embeddings_file: Path,
+    *,
+    reuse_existing: bool = True,
 ) -> None:
-    """Embed all record contents in batched passes and write embeddings.bin with
+    """Embed record contents in batched passes and write embeddings.bin with
     a model+dimension header. Records whose vector could not be produced (the
     embedder was unreachable under unreachable_policy:skip) are written with no
-    vector and left as embedding_status='pending' for a later sweep."""
+    vector and left as embedding_status='pending' for a later sweep.
+
+    Passage ids are content-addressed (``_passage_targets`` puts a hash of the
+    passage text in the id), so a passage whose id is already in the existing
+    index under the same model and dimension has, by construction, the same
+    vector. Those are carried over and only new or changed passages go to the
+    embedder — a rebuild after one edited note costs one passage, not the whole
+    vault. Reuse is abandoned (full re-embed, the old behaviour) whenever it
+    could mix vector spaces: a changed model, a dimension mismatch, hash mode,
+    or the embedder falling back to hash vectors mid-run."""
     provider = EmbeddingProvider(load_config())
     batch_size = max(1, int(provider.settings.get("batch_size", 64) or 64))
+
+    reusable: dict[str, list[float]] = {}
+    reuse_model, reuse_dimension = "none", 0
+    if reuse_existing and getattr(provider, "mode", "auto") != "hash":
+        from .vector_store import read_raw_vectors
+
+        existing_model, existing_dimension, existing = read_raw_vectors(embeddings_file)
+        if (
+            existing
+            and existing_dimension > 0
+            and "hash" not in existing_model.lower()
+            and existing_model == str(provider.settings.get("model", ""))
+        ):
+            wanted = {target_id for target_id, _ in embed_targets}
+            reusable = {
+                record_id: vector
+                for record_id, vector in existing.items()
+                if record_id in wanted and len(vector) == existing_dimension
+            }
+            reuse_model, reuse_dimension = existing_model, existing_dimension
+
+    to_embed = [(target_id, content) for target_id, content in embed_targets if target_id not in reusable]
+
+    # Fresh results by id, merged back in the original target order below so the
+    # written index and the per-record status updates are ordered exactly as a
+    # full re-embed would have produced them.
+    fresh: dict[str, tuple[list[float] | None, str]] = {}
+    index_model = "none"
+    index_dimension = 0
+    saw_semantic = False
+
+    for start in range(0, len(to_embed), batch_size):
+        chunk = to_embed[start : start + batch_size]
+        outcome = provider.embed_records([content for _, content in chunk])
+        if reusable and (
+            outcome.mode_used == "hash"
+            or (
+                outcome.mode_used == "semantic"
+                and (outcome.model != reuse_model or outcome.dimension != reuse_dimension)
+            )
+        ):
+            # Fresh vectors would not live in the same space as the carried-over
+            # ones. Throw the partial work away and re-embed everything.
+            return _embed_and_write(conn, embed_targets, embeddings_file, reuse_existing=False)
+        for (file_id, _content), vector in zip(chunk, outcome.vectors):
+            if vector is None:
+                status = "pending"
+            elif outcome.mode_used == "hash":
+                status = "hash"
+            else:
+                status = "embedded"
+            fresh[file_id] = (vector, status)
+        if outcome.mode_used == "semantic":
+            saw_semantic = True
+            index_model = outcome.model
+            index_dimension = outcome.dimension
+        elif outcome.mode_used == "hash" and not saw_semantic:
+            index_model = outcome.model
+            index_dimension = outcome.dimension
+
+    if not saw_semantic and reusable:
+        index_model, index_dimension = reuse_model, reuse_dimension
 
     records: list[tuple[str, list[float] | None]] = []
     # Status updates are collected and applied in ONE short transaction after
@@ -1056,29 +1139,13 @@ def _embed_and_write(
     # the whole phase, so the scheduler, tracing and capture all timed out at
     # 30s ("database is locked" bursts, 2026-10-03).
     status_updates: list[tuple[str, str]] = []
-    index_model = "none"
-    index_dimension = 0
-    saw_semantic = False
-
-    for start in range(0, len(embed_targets), batch_size):
-        chunk = embed_targets[start : start + batch_size]
-        outcome = provider.embed_records([content for _, content in chunk])
-        for (file_id, _content), vector in zip(chunk, outcome.vectors):
-            records.append((file_id, vector))
-            if vector is None:
-                status = "pending"
-            elif outcome.mode_used == "hash":
-                status = "hash"
-            else:
-                status = "embedded"
-            status_updates.append((status, _parent_record_id(file_id)))
-        if outcome.mode_used == "semantic":
-            saw_semantic = True
-            index_model = outcome.model
-            index_dimension = outcome.dimension
-        elif outcome.mode_used == "hash" and not saw_semantic:
-            index_model = outcome.model
-            index_dimension = outcome.dimension
+    for file_id, _content in embed_targets:
+        if file_id in reusable:
+            vector, status = reusable[file_id], "embedded"
+        else:
+            vector, status = fresh[file_id]
+        records.append((file_id, vector))
+        status_updates.append((status, _parent_record_id(file_id)))
 
     conn.executemany("UPDATE files SET embedding_status = ? WHERE id = ?", status_updates)
     conn.commit()
@@ -1162,6 +1229,24 @@ def embed_pending_records(
                 )
                 return {"pending": len(pending), "embedded": 0,
                         "still_pending": len(pending), "mode_used": "refused"}
+            # Passage ids are content-addressed, so a pending record's passage
+            # that already has a vector under the same model and dimension needs
+            # no new one. Records are routinely pending only because a rebuild
+            # was interrupted after resetting every status; re-embedding the
+            # whole vault from here was the slow path of that failure.
+            reusable_ids: set[str] = set()
+            if (
+                getattr(provider, "mode", "auto") != "hash"
+                and existing.vectors
+                and existing.dimension > 0
+                and "hash" not in existing.model.lower()
+                and existing.model == str(provider.settings.get("model", ""))
+            ):
+                reusable_ids = {
+                    target_id
+                    for target_id, _content in targets
+                    if len(existing.vectors.get(target_id, ())) == existing.dimension
+                }
             merged: dict[str, list[float]] = dict(existing.vectors)
             for row in pending:
                 prefix = f"{str(row['id'])}::passage:"
@@ -1170,7 +1255,7 @@ def embed_pending_records(
                 # passage vectors before replacing it with the canonical set.
                 merged.pop(str(row["id"]), None)
                 for embedding_id in list(merged):
-                    if embedding_id.startswith(prefix):
+                    if embedding_id.startswith(prefix) and embedding_id not in reusable_ids:
                         del merged[embedding_id]
             index_model = existing.model
             index_dimension = existing.dimension
@@ -1181,9 +1266,15 @@ def embed_pending_records(
             # _embed_and_write: UPDATEs issued between slow embedding batches hold
             # the writer lock for the whole run.
             status_updates: list[tuple[str, str]] = []
+            for target_id in sorted(reusable_ids):
+                status_updates.append(("embedded", _parent_record_id(target_id)))
+                embedded += 1
+            if reusable_ids:
+                mode_used = "reused"
+            to_embed = [target for target in targets if target[0] not in reusable_ids]
             batch_size = max(1, int(provider.settings.get("batch_size", 64) or 64))
-            for start in range(0, len(targets), batch_size):
-                chunk = targets[start : start + batch_size]
+            for start in range(0, len(to_embed), batch_size):
+                chunk = to_embed[start : start + batch_size]
                 outcome = provider.embed_records([content for _, content in chunk])
                 mode_used = outcome.mode_used
                 if outcome.mode_used == "skip":

@@ -147,22 +147,11 @@ def clear_index_cache() -> None:
     _INDEX_CACHE.clear()
 
 
-def load_index(path: Path, *, config: dict[str, Any] | None = None) -> EmbeddingIndex:
-    """Load ``embeddings.bin`` into an in-memory ``{id: vector}`` map exactly
-    once, cached keyed by file path + mtime + size. Subsequent calls within the
-    same process reuse the parsed map until the file changes on disk.
+def _read_embeddings_file(path: Path) -> tuple[str, int, dict[str, list[float]]]:
+    """Parse ``embeddings.bin`` into ``(model, dimension, {id: raw vector})``.
 
-    When anisotropy correction is enabled (the default) and the corpus is a
-    real semantic space (not the hash fallback), the loaded vectors are
-    corrected once here and the calibration rides the cache."""
-    if not path.exists():
-        return EmbeddingIndex(model="none", dimension=0, vectors={})
-    stat = path.stat()
-    key = str(path.resolve())
-    cached = _INDEX_CACHE.get(key)
-    if cached is not None and cached[0] == stat.st_mtime and cached[1] == stat.st_size:
-        return cached[2]
-
+    No calibration, no caching — just the bytes on disk. Shared by
+    :func:`load_index` and :func:`read_raw_vectors`."""
     model = "legacy"
     dimension = 0
     vectors: dict[str, list[float]] = {}
@@ -192,6 +181,39 @@ def load_index(path: Path, *, config: dict[str, Any] | None = None) -> Embedding
     # first vector so the dim-mismatch guard still has something to compare.
     if dimension == 0 and vectors:
         dimension = len(next(iter(vectors.values())))
+    return model, dimension, vectors
+
+
+def read_raw_vectors(path: Path) -> tuple[str, int, dict[str, list[float]]]:
+    """Raw ``(model, dimension, {id: vector})`` from an existing index, or
+    ``("none", 0, {})`` when the file is missing or unreadable. Unlike
+    :func:`load_index` this skips anisotropy calibration, so it is cheap enough
+    to call at the start of a rebuild to find vectors worth reusing."""
+    if not path.exists():
+        return "none", 0, {}
+    try:
+        return _read_embeddings_file(path)
+    except (OSError, ValueError):
+        return "none", 0, {}
+
+
+def load_index(path: Path, *, config: dict[str, Any] | None = None) -> EmbeddingIndex:
+    """Load ``embeddings.bin`` into an in-memory ``{id: vector}`` map exactly
+    once, cached keyed by file path + mtime + size. Subsequent calls within the
+    same process reuse the parsed map until the file changes on disk.
+
+    When anisotropy correction is enabled (the default) and the corpus is a
+    real semantic space (not the hash fallback), the loaded vectors are
+    corrected once here and the calibration rides the cache."""
+    if not path.exists():
+        return EmbeddingIndex(model="none", dimension=0, vectors={})
+    stat = path.stat()
+    key = str(path.resolve())
+    cached = _INDEX_CACHE.get(key)
+    if cached is not None and cached[0] == stat.st_mtime and cached[1] == stat.st_size:
+        return cached[2]
+
+    model, dimension, vectors = _read_embeddings_file(path)
 
     calibration = None
     scoring_vectors = None

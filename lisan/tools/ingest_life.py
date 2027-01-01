@@ -101,6 +101,13 @@ def ingest_life_sources(
         "knowledge_records": 0,
         "already_ingested": 0,
         "rewrite_jobs": 0,
+        # Quarantine candidates newly written this run (an existing candidate
+        # is found, not rewritten, so it does not count).
+        "identity_candidates_written": 0,
+        # Per-note assimilation attempts that raised. A failure may have
+        # written some records before it did, so it counts as a change.
+        "failures": 0,
+        "reindexed": False,
         "warnings": [],
         "plan_only": plan_only,
     }
@@ -133,6 +140,7 @@ def ingest_life_sources(
             _assimilate_entity_note(item, vault=vault, db_path=db_path, replace=replace, summary=summary)
         except Exception as exc:
             log_error(vault, f"life_ingest entity note failed: {item['path']}", exc)
+            summary["failures"] += 1
             summary["warnings"].append(f"entity note failed: {item['path'].name}: {exc}")
 
     for item in routed["episode"]:
@@ -142,14 +150,38 @@ def ingest_life_sources(
             summary["already_ingested"] += 1
         except Exception as exc:
             log_error(vault, f"life_ingest episode note failed: {item['path']}", exc)
+            summary["failures"] += 1
             summary["warnings"].append(f"episode note failed: {item['path'].name}: {exc}")
 
     knowledge_files = [item["path"] for item in routed["knowledge"]]
     if knowledge_files:
         _ingest_knowledge(knowledge_files, vault=vault, db_path=db_path, replace=replace, summary=summary)
 
-    _reindex_all(vault, db_path)
+    # A full rebuild re-reads every record in the vault; skip it when this run
+    # wrote nothing. Re-ingesting a folder that is already assimilated (a
+    # nightly skill, a retrying agent) used to trigger a whole-vault rebuild
+    # each time just to learn that nothing had changed.
+    if _vault_changed(summary):
+        _reindex_all(vault, db_path)
+        summary["reindexed"] = True
     return summary
+
+
+def _vault_changed(summary: dict[str, Any]) -> bool:
+    """True when an assimilation run wrote or may have written vault records.
+
+    ``entities_enriched`` is deliberately absent: it is appended whenever a note
+    *matches* an existing entity, including when the note was already ingested
+    and nothing was written. The real write signals are below."""
+    return bool(
+        summary["entities_created"]
+        or summary["episodes_created"]
+        or summary["knowledge_documents"]
+        or summary["knowledge_records"]
+        or summary["rewrite_jobs"]
+        or summary["identity_candidates_written"]
+        or summary["failures"]
+    )
 
 
 # ------------------------------------------------------------- classification
@@ -276,11 +308,15 @@ def _assimilate_entity_note(
         reason = "multiple_existing_identity_candidates" if len(exact_matches) > 1 else "insufficient_identity_evidence"
         if len(exact_matches) > 1 or not evidence["qualified"]:
             ref = str(path)
+            candidate_dir = vault / "quarantine" / "identity-candidates"
+            known_candidates = {c.name for c in candidate_dir.glob("*.md")} if candidate_dir.is_dir() else set()
             candidate = quarantine_identity_candidate(
                 vault, name=name, summary=f"Person proposed from life note: {name}",
                 source_ref=ref, evidence=evidence, reason=reason,
                 matching_entities=sorted(str(match) for match in exact_matches),
             )
+            if candidate.name not in known_candidates:
+                summary["identity_candidates_written"] += 1
             log_identity_decision(
                 vault, name=name, decision="quarantine", evidence=evidence,
                 source_ref=ref, reason=reason,
@@ -455,6 +491,7 @@ def _ingest_knowledge(
             continue
         except Exception as exc:
             log_error(vault, f"life_ingest knowledge failed: {path}", exc)
+            summary["failures"] += 1
             summary["warnings"].append(f"knowledge failed: {path.name}: {exc}")
             continue
         summary["knowledge_documents"] += len(result.get("documents") or [])
