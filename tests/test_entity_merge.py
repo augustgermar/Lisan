@@ -296,6 +296,14 @@ class CreateEntityStubsTests(unittest.TestCase):
             )
             self.assertEqual([p.name for p in touched], ["alice.md"])
 
+    def test_relationship_signal_not_attributed_to_other_person_in_sentence(self) -> None:
+        from lisan.tools.identity_quarantine import assess_person_identity
+
+        source = "Ruth said Alice is my daughter."
+        self.assertFalse(assess_person_identity("Ruth", source)["qualified"])
+        self.assertTrue(assess_person_identity("Alice", source)["qualified"])
+        self.assertTrue(assess_person_identity("Ruth", "Ruth, my daughter, visited.")["qualified"])
+
     def test_full_name_plus_relationship_signal_mints_and_logs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             vault = Path(tmp)

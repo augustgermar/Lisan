@@ -92,7 +92,10 @@ def assess_person_identity(name: str, source_text: str) -> dict[str, Any]:
             name_expr = re.escape(match.group(0))
             signal = None
             relation = r"(?:friend|partner|spouse|daughter|son|mother|father|sister|brother|aunt|uncle|cousin|wife|husband|girlfriend|boyfriend|colleague|coworker)"
-            if re.search(rf"\b(?:my|our|his|her|their)\s+(?:\w+\s+)?{relation}\s+(?:named\s+)?{name_expr}\b", evidence_window, re.IGNORECASE) or re.search(rf"{name_expr}\b.{{0,35}}\b(?:is|was)\s+(?:my|our|his|her|their)\s+(?:\w+\s+)?{relation}\b", evidence_window, re.IGNORECASE):
+            # Keep the copula/appositive adjacent to the candidate name.
+            # A loose gap misattributes another person's relationship in
+            # sentences such as "Ruth said Alice is my daughter."
+            if re.search(rf"\b(?:my|our|his|her|their)\s+(?:\w+\s+)?{relation}\s+(?:named\s+)?{name_expr}\b", evidence_window, re.IGNORECASE) or re.search(rf"{name_expr}\b\s*(?:,\s*(?:who\s+)?)?(?:is|was)\s+(?:also\s+)?(?:my|our|his|her|their)\s+(?:\w+\s+)?{relation}\b", evidence_window, re.IGNORECASE) or re.search(rf"{name_expr}\b\s*,\s*(?:my|our|his|her|their)\s+(?:\w+\s+)?{relation}\s*,", evidence_window, re.IGNORECASE):
                 signal = "relationship_to_principal"
             elif re.search(
                 rf"{name_expr}\b.{{0,35}}\b(?:and i|and we)\b.{{0,25}}\b(?:grabbed drinks|had dinner|went out|met|saw|visited|talked)\b"
@@ -192,3 +195,33 @@ def log_identity_decision(vault: Path, *, name: str, decision: str,
     }
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(event, ensure_ascii=True, sort_keys=True) + "\n")
+
+
+def resolve_identity_candidates(vault: Path, *, name: str, entity_path: str) -> int:
+    """Mark pending candidates for a now-minted/matched person resolved.
+
+    Without this, weak mentions quarantine, a later strong mention mints,
+    and the candidate queue still asks the owner to review a settled person.
+    """
+    from ..frontmatter import load_markdown
+
+    root = vault / "quarantine" / "identity-candidates"
+    if not root.exists():
+        return 0
+    resolved = 0
+    for path in root.glob("*.md"):
+        try:
+            doc = load_markdown(path)
+        except Exception:
+            continue
+        fm = dict(doc.frontmatter)
+        if fm.get("status") != "pending_owner_review":
+            continue
+        if str(fm.get("candidate_name") or "").casefold() != name.casefold():
+            continue
+        fm["status"] = "resolved_minted"
+        fm["resolved_entity"] = entity_path
+        fm["resolved_at"] = datetime.now(UTC).isoformat()
+        write_markdown(path, fm, doc.body)
+        resolved += 1
+    return resolved
