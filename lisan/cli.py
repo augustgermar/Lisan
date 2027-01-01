@@ -140,8 +140,14 @@ def _read_input(path: str) -> str:
 def _identity_command(args: argparse.Namespace) -> int:
     from .tools import agent_keys
     from .tools.primer_index import (
-        assistant_aliases, assistant_display_name, assistant_hash, assistant_key_fingerprint,
-        assistant_name, assistant_say_it, assistant_verify_phrase, principal_name,
+        assistant_aliases,
+        assistant_display_name,
+        assistant_hash,
+        assistant_key_fingerprint,
+        assistant_name,
+        assistant_say_it,
+        assistant_verify_phrase,
+        principal_name,
     )
 
     vault: Path = args.vault

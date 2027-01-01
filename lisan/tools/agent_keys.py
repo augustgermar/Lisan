@@ -47,7 +47,7 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from ..paths import credentials_root
@@ -262,7 +262,7 @@ def sign_message(vault: Path, body: str, *, to: str = "*", now: datetime | None 
     key = load_agent_key(digest)
     if key is None:
         raise SigningUnavailable("this agent has no signing key yet; the owner can create one with `lisan identity keygen`")
-    when = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
+    when = (now or datetime.now(UTC)).astimezone(UTC).replace(microsecond=0)
     headers = {
         "From": _clean_header(display),
         "Agent": digest,
@@ -400,9 +400,9 @@ def verify_message(vault: Path | None, text: str, *, now: datetime | None = None
         result.status = "unavailable"
         return result
 
-    when = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    when = (now or datetime.now(UTC)).astimezone(UTC)
     try:
-        sent = datetime.strptime(headers["Date"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        sent = datetime.strptime(headers["Date"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
     except ValueError:
         result.status, result.detail = "malformed", "Date header is not an ISO UTC timestamp"
         return result
@@ -455,7 +455,7 @@ def trust_sender(vault: Path | None, text: str, *, replace: bool = False, now: d
         "public_key": result.public_key,
         "fingerprint": result.fingerprint,
         "verify_phrase": result.verify_phrase,
-        "trusted_at": (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "trusted_at": (now or datetime.now(UTC)).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     _write_private_json(known_agents_path(), known)
     result.status = "trusted"

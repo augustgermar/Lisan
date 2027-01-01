@@ -31,9 +31,9 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Iterable, Sequence
 
 # ── Sound inventory ──────────────────────────────────────────────────────────
 # One character per sound; "S" is the "sh" sound.

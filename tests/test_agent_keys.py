@@ -3,7 +3,7 @@ from __future__ import annotations
 import shutil
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,7 +13,7 @@ from lisan.tools.kernel import compute_kernel_hash, stored_kernel_hash
 from lisan.tools.onboarding import _write_identity_core
 from lisan.tools.primer_index import assistant_key_fingerprint, assistant_public_key, assistant_verify_phrase
 
-NOW = datetime(2026, 11, 11, 12, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 11, 11, 12, 0, tzinfo=UTC)
 
 
 def _make_vault(root: Path, seed: str, principal: str) -> Path:
