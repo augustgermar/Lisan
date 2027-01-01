@@ -1680,9 +1680,11 @@ def _keyword_hit(text: str, keywords: set[str]) -> bool:
     Substring matching classified syntax-notes as financial ("tax" in
     "syntax") and author-bio as sealed ("auth" in "author"), while compound
     names like clientSecret/medicalRecords/tax2026/passwords must still hit.
-    Split camelCase, tokenize, strip trailing digits/plural s.
+    Split camelCase and acronym compounds (DBPassword, AWSSecret,
+    SQLCredentials), tokenize, strip trailing digits/plural s.
     """
-    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
+    spaced = re.sub(r"(?<=[A-Z0-9])(?=[A-Z][a-z])", " ", text)
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", spaced)
     tokens = []
     for tok in re.findall(r"[a-z]+[0-9]*", spaced.lower()):
         tok = tok.rstrip("0123456789")

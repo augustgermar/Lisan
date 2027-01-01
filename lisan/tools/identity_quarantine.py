@@ -92,7 +92,10 @@ def assess_person_identity(name: str, source_text: str) -> dict[str, Any]:
             name_expr = re.escape(match.group(0))
             signal = None
             relation = r"(?:friend|partner|spouse|daughter|son|mother|father|sister|brother|aunt|uncle|cousin|wife|husband|girlfriend|boyfriend|colleague|coworker)"
-            if re.search(rf"\b(?:my|our|his|her|their)\s+(?:\w+\s+)?{relation}\s+(?:named\s+)?{name_expr}\b", evidence_window, re.IGNORECASE) or re.search(rf"{name_expr}\b.{{0,35}}\b(?:is|was)\s+(?:my|our|his|her|their)\s+(?:\w+\s+)?{relation}\b", evidence_window, re.IGNORECASE):
+            # Keep the copula/appositive adjacent to the candidate name.
+            # A loose gap misattributes another person's relationship in
+            # sentences such as "Ruth said Alice is my daughter."
+            if re.search(rf"\b(?:my|our|his|her|their)\s+(?:\w+\s+)?{relation}\s+(?:named\s+)?{name_expr}\b", evidence_window, re.IGNORECASE) or re.search(rf"{name_expr}\b\s*(?:,\s*(?:who\s+)?)?(?:is|was)\s+(?:also\s+)?(?:my|our|his|her|their)\s+(?:\w+\s+)?{relation}\b", evidence_window, re.IGNORECASE) or re.search(rf"{name_expr}\b\s*,\s*(?:my|our|his|her|their)\s+(?:\w+\s+)?{relation}\s*,", evidence_window, re.IGNORECASE):
                 signal = "relationship_to_principal"
             elif re.search(
                 rf"{name_expr}\b.{{0,35}}\b(?:and i|and we)\b.{{0,25}}\b(?:grabbed drinks|had dinner|went out|met|saw|visited|talked)\b"

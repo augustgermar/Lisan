@@ -40,7 +40,8 @@ class Round2Tests(unittest.TestCase):
             "workshop-plan.md": "medium", "therapist-notes.md": "restricted",
             "counseling.md": "restricted", "tax2026.md": "high",
             "clientSecret.md": "sealed", "medicalRecords.md": "restricted",
-            "passwords.md": "sealed",
+            "passwords.md": "sealed", "DBPassword.md": "sealed",
+            "AWSSecret.md": "sealed", "SQLCredentials.md": "sealed",
         }
         for name, expected in cases.items():
             self.assertEqual(_classify_sensitivity(Path(name), "markdown"), expected, name)
