@@ -56,10 +56,27 @@ def resolve_route(routing: dict[str, Any], agent: str, significance: str) -> str
     )
 
 
+def provider_enabled(config: dict[str, Any], provider: str) -> bool:
+    """Only an explicit ``enabled: false`` disables a provider.
+
+    The flag shipped in config.example.json (openai/google/openrouter off)
+    but nothing read it, so a disabled provider could still be routed to,
+    fallen back to, or named by a hardcoded default (self-eval judge) and
+    receive vault context. Absent flag = enabled, for back-compat.
+    """
+    entry = (config.get("providers", {}) or {}).get(provider) or {}
+    return entry.get("enabled") is not False
+
+
 def select_provider(config: dict[str, Any], agent: str, significance: str, override_provider: str | None = None, override_model: str | None = None) -> ProviderSelection:
     routing = config.get("routing", {})
     providers = config.get("providers", {})
     provider = override_provider or resolve_route(routing, agent, significance)
+    if not provider_enabled(config, provider):
+        raise ProviderRoutingError(
+            f"provider {provider!r} is disabled in config (providers.{provider}.enabled=false); "
+            f"agent {agent!r} cannot route to it"
+        )
     model = override_model or providers.get(provider, {}).get("default_model")
     return ProviderSelection(provider=provider, model=model)
 
@@ -91,7 +108,7 @@ def fallback_chain(config: dict[str, Any], provider: str) -> list[str]:
         names = [entry] if isinstance(entry, str) else list(entry or [])
         for name in names:
             name = str(name).strip()
-            if name and name not in chain:
+            if name and name not in chain and provider_enabled(config, name):
                 chain.append(name)
                 queue.append(name)
     return chain
