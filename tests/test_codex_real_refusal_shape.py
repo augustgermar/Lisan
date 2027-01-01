@@ -55,8 +55,8 @@ def test_lookalikes_stay_unproven(name, stream):
 
 
 # ---- end to end through run_codex with a stand-in binary emitting the real capture
-from tests.test_codex_executor_failure import _launches, _run, _script, env  # noqa: E402,F401
 from lisan.providers.codex import ExecutorFailure  # noqa: E402
+from tests.test_codex_executor_failure import _launches, _run, _script, env  # noqa: E402,F401
 
 
 def test_real_refusal_end_to_end_is_pre_effect_and_launches_once(env):  # noqa: F811 - pytest fixture injection
