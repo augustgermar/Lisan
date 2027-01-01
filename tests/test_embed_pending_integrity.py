@@ -93,3 +93,80 @@ def test_the_drain_holds_the_embeddings_lock(tmp_path, monkeypatch):
     monkeypatch.setattr(ri, "EmbeddingProvider", Probe)
     ri.embed_pending_records(vault, db)
     assert seen and set(seen) == {"held"}
+
+
+class _CountingProvider:
+    """Same vectors as _FakeProvider, but records what it was asked to embed and
+    declares the model the index was written with, so reuse is eligible."""
+
+    settings = {"batch_size": 64, "model": "fake"}
+    seen: list[str] = []
+
+    def __init__(self, *_):
+        pass
+
+    def embed_records(self, texts):
+        type(self).seen.extend(texts)
+        return SimpleNamespace(mode_used="semantic", dimension=2, model="fake",
+                               vectors=[[1.0, float(len(t) % 7)] for t in texts])
+
+
+def _reset_to_pending(db):
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE files SET embedding_status = 'pending'")
+    conn.commit()
+    conn.close()
+
+
+def test_interrupted_rebuild_does_not_reembed_what_is_already_indexed(tmp_path, monkeypatch):
+    """A rebuild that dies after resetting every status leaves the whole vault
+    'pending' while embeddings.bin still holds every vector. The drain used to
+    delete those vectors and re-embed them all."""
+    vault, db = _pending_vault(tmp_path)
+    monkeypatch.setattr(ri, "EmbeddingProvider", _CountingProvider)
+    _CountingProvider.seen = []
+    first = ri.embed_pending_records(vault, db)
+    assert first["embedded"] >= 2 and _CountingProvider.seen
+    before = dict(vector_store.load_index(db.parent / "embeddings.bin").vectors)
+
+    _reset_to_pending(db)
+    _CountingProvider.seen = []
+    out = ri.embed_pending_records(vault, db)
+
+    assert _CountingProvider.seen == []
+    assert out["embedded"] == first["embedded"]
+    assert _statuses(db) == {"embedded"}
+    assert dict(vector_store.load_index(db.parent / "embeddings.bin").vectors) == before
+
+
+def test_only_changed_records_are_reembedded_on_drain(tmp_path, monkeypatch):
+    vault, db = _pending_vault(tmp_path)
+    monkeypatch.setattr(ri, "EmbeddingProvider", _CountingProvider)
+    ri.embed_pending_records(vault, db)
+    old_ids = set(vector_store.load_index(db.parent / "embeddings.bin").vectors)
+
+    robin = next(p for p in (vault / "entities").rglob("*.md") if "robin" in p.name.lower())
+    robin.write_text(robin.read_text(encoding="utf-8") + "\nRobin took up beekeeping this spring.\n", encoding="utf-8")
+    _reset_to_pending(db)
+    _CountingProvider.seen = []
+    ri.embed_pending_records(vault, db)
+
+    assert len(_CountingProvider.seen) == 1 and "beekeeping" in _CountingProvider.seen[0]
+    new_ids = set(vector_store.load_index(db.parent / "embeddings.bin").vectors)
+    assert len(new_ids - old_ids) == 1 and len(old_ids - new_ids) == 1  # one passage replaced
+    assert _statuses(db) == {"embedded"}
+
+
+def test_drain_does_not_reuse_vectors_from_a_different_model(tmp_path, monkeypatch):
+    vault, db = _pending_vault(tmp_path)
+    monkeypatch.setattr(ri, "EmbeddingProvider", _CountingProvider)
+    ri.embed_pending_records(vault, db)
+    _reset_to_pending(db)
+
+    class OtherModel(_CountingProvider):
+        settings = {"batch_size": 64, "model": "a-different-model"}
+
+    monkeypatch.setattr(ri, "EmbeddingProvider", OtherModel)
+    OtherModel.seen = []
+    ri.embed_pending_records(vault, db)
+    assert OtherModel.seen, "vectors from another model were reused"

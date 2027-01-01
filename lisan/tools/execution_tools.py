@@ -1428,7 +1428,7 @@ def ingest_files_tool(
 
     created = result.get("entities_created") or []
     parts = [
-        f"Assimilated {total} file(s):",
+        f"Assimilated {total} file(s):" if result.get("reindexed") else f"Checked {total} file(s):",
         f"{len(created)} new entities ({', '.join(e['name'] for e in created[:8])}{'…' if len(created) > 8 else ''})" if created else "",
         f"{len(result.get('entities_enriched') or [])} existing entities enriched" if result.get("entities_enriched") else "",
         f"{result.get('episodes_created', 0)} episodes" if result.get("episodes_created") else "",
@@ -1440,6 +1440,10 @@ def ingest_files_tool(
     if warnings:
         parts.append(f"{len(warnings)} warning(s): " + "; ".join(str(w) for w in warnings[:3]))
     summary_text = " ".join(p for p in parts if p)
+    if not result.get("reindexed"):
+        # Say it outright: an agent that cannot tell "nothing new" from "did not
+        # work" retries, and every retry re-reads the whole source folder.
+        summary_text += " Nothing new was written, so there is nothing more to ingest; do not call this again for the same source."
     try:
         from datetime import datetime
         state_dir = vault / "state"

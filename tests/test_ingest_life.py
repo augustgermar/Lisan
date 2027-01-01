@@ -7,6 +7,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from lisan.frontmatter import load_markdown
 from lisan.paths import ensure_repo_layout, vault_root
@@ -158,6 +159,54 @@ class AssimilationTests(_Env):
         ruth = next(p for p in (self.vault / "entities").rglob("*.md")
                     if load_markdown(p).frontmatter.get("canonical_name") == "Ruth Varga")
         self.assertEqual(len(load_markdown(ruth).frontmatter["source_log"]), 1)
+
+    def test_rerun_of_unchanged_folder_skips_the_full_reindex(self):
+        """Re-ingesting an already-assimilated folder used to rebuild the whole
+        vault index (and every embedding) just to learn nothing had changed."""
+        import lisan.tools.rebuild_index as ri
+
+        real = ri.rebuild_index
+        with patch.object(ri, "rebuild_index", wraps=real) as spy:
+            first = ingest_life_sources([self.src], vault=self.vault, db_path=self.db)
+            self.assertTrue(first["reindexed"])
+            self.assertEqual(spy.call_count, 1)
+            second = ingest_life_sources([self.src], vault=self.vault, db_path=self.db)
+            third = ingest_life_sources([self.src], vault=self.vault, db_path=self.db, replace=False)
+        self.assertFalse(second["reindexed"])
+        self.assertFalse(third["reindexed"])
+        self.assertEqual(spy.call_count, 1, "unchanged re-ingest triggered a rebuild")
+
+    def test_edited_note_still_triggers_a_reindex(self):
+        import lisan.tools.rebuild_index as ri
+
+        ingest_life_sources([self.src], vault=self.vault, db_path=self.db)
+        note = self.src / "Relational" / "People" / "ruth-varga.md"
+        note.write_text(note.read_text(encoding="utf-8") + "\nShe just got engaged.", encoding="utf-8")
+        with patch.object(ri, "rebuild_index", wraps=ri.rebuild_index) as spy:
+            again = ingest_life_sources([self.src], vault=self.vault, db_path=self.db, replace=True)
+        self.assertTrue(again["reindexed"])
+        self.assertEqual(spy.call_count, 1)
+
+    def test_tool_says_plainly_when_a_rerun_found_nothing_new(self):
+        """An agent that cannot tell "nothing new" from "did not work" retries,
+        and each retry re-reads the whole source folder."""
+        from lisan.tools.execution_tools import ingest_files_tool
+
+        first = ingest_files_tool(path=str(self.src), vault=self.vault, db_path=self.db)
+        self.assertIn("Assimilated", first)
+        self.assertNotIn("do not call this again", first)
+        second = ingest_files_tool(path=str(self.src), vault=self.vault, db_path=self.db)
+        self.assertIn("Checked", second)
+        self.assertNotIn("Assimilated", second)
+        self.assertIn("do not call this again", second)
+
+    def test_plan_only_never_reindexes(self):
+        import lisan.tools.rebuild_index as ri
+
+        with patch.object(ri, "rebuild_index", wraps=ri.rebuild_index) as spy:
+            plan = ingest_life_sources([self.src], vault=self.vault, db_path=self.db, plan_only=True)
+        self.assertFalse(plan["reindexed"])
+        self.assertEqual(spy.call_count, 0)
 
     def test_edited_note_appends_new_log_entry(self):
         ingest_life_sources([self.src], vault=self.vault, db_path=self.db)
