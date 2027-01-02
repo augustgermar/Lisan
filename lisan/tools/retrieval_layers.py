@@ -473,20 +473,43 @@ def _row_valid_at(row: sqlite3.Row, as_of: date) -> bool:
     return (start is None or start <= as_of) and (end is None or as_of < end)
 
 
-def _query_as_of(query: str) -> date | None:
-    match = re.search(r"\b(?:as\s+of|on|at)\s+(\d{4}-\d{2}-\d{2})\b", query, re.I)
-    if not match:
-        return None
-    try:
-        return date.fromisoformat(match.group(1))
-    except ValueError:
-        return None
-
-
 _AS_OF_MONTHS = (
     "january", "february", "march", "april", "may", "june",
     "july", "august", "september", "october", "november", "december",
 )
+
+
+def _query_as_of(query: str) -> date | None:
+    match = re.search(r"\b(?:as\s+of|on|at)\s+(\d{4}-\d{2}-\d{2})\b", query, re.I)
+    if match:
+        try:
+            return date.fromisoformat(match.group(1))
+        except ValueError:
+            return None
+    months = "|".join(_AS_OF_MONTHS)
+    # Natural-language dates: "as of 1 February 2026", "on February 1, 2026".
+    match = re.search(
+        r"\b(?:as\s+of|on|at)\s+(?:(\d{1,2})\s+(" + months + r")|(" + months + r")\s+(\d{1,2})(?:st|nd|rd|th)?,?)\s+(\d{4})\b",
+        query, re.I,
+    )
+    if match:
+        day = int(match.group(1) or match.group(4))
+        month = _AS_OF_MONTHS.index((match.group(2) or match.group(3)).lower()) + 1
+        try:
+            return date(int(match.group(5)), month, day)
+        except ValueError:
+            return None
+    # Month precision: "in February 2026" / "as of February 2026". Without
+    # this, validity filtering never ran for natural phrasing and later
+    # records leaked into historical answers (round-3 eval). Mid-month is
+    # the least-wrong single cutoff for a month-precision question.
+    match = re.search(
+        r"\b(?:in|as\s+of|during)\s+(" + months + r")\s+(\d{4})\b", query, re.I
+    )
+    if match:
+        month = _AS_OF_MONTHS.index(match.group(1).lower()) + 1
+        return date(int(match.group(2)), month, 15)
+    return None
 _AS_OF_MONTH_RE = re.compile(r"\bin\s+(?:" + "|".join(_AS_OF_MONTHS) + r")\b")
 
 
